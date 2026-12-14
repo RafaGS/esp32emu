@@ -16,7 +16,9 @@
  * scaling modes. Every fourth program has its SSI words as frames inside the core
  * (dsp56k_ssi_frames(): taken at the first instruction boundary at or past
  * each frame's clock either way) instead of outside events; the words sent
- * are compared too.
+ * are compared too; half of those have hdsp.lod's SSI vectors (esp32sgi's
+ * Indigo: fast interrupts at IPL 2, TIE and RIE on, now and then one of
+ * them a long interrupt, a jump or a MOVEC, or rewritten by the machine).
  *
  * Every third program lies in external P: memory across a page's end (the
  * code memory: dsp56k_code_memory()), $0BC0-$0C40 in operating mode 0 or
@@ -46,9 +48,10 @@
  *
  * Built with DSP56K_JIT (runcheck_jit): the run's core has the translator
  * (dsp56k_jit.c, its code through rvjit's host/rvsim.c), the step's not;
- * and three fixed checks first: patch_check() (code the program patches),
+ * and four fixed checks first: patch_check() (code the program patches),
  * baked_check() (a page a block writes by address, later code),
- * mtrack_check() (M0-M2 as a block's MOVECs set them: no word handed over).
+ * mtrack_check() (M0-M2 as a block's MOVECs set them: no word handed over),
+ * vecdrop_check() (a fast interrupt writes code blocks were made from).
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -98,7 +101,7 @@ static uint32_t rnd(void)
     return (uint32_t)(s_rng >> 16);
 }
 
-enum { EV_SLOT, EV_IRQA, EV_IRQB, EV_NMI, EV_HOST_W, EV_HOST_R, EV_IDLE, EV_POKE };
+enum { EV_SLOT, EV_IRQA, EV_IRQB, EV_NMI, EV_HOST_W, EV_HOST_R, EV_IDLE, EV_POKE, EV_PPOKE };
 typedef struct {
     uint64_t t;
     int kind;
@@ -117,6 +120,9 @@ static int ev_cmp(const void *x, const void *y)
 
 static bool s_ext;                                      /* (this program in external memory) */
 static bool s_fixed;                                    /* (the fixed external program: no machine writes) */
+static bool s_frames;                                   /* (this program's SSI words from the core) */
+static bool s_hdsp;                                     /* (... with hdsp.lod's vectors, or one of setup()'s
+                                                           variants) */
 static uint16_t s_base;                                 /* (its first word: $0100, or $0BC0/$09C0 external) */
 
 /* Y:$FF00-$FFFF: memory, but through the bus; a write to $FFF0-$FFFF ends
@@ -340,6 +346,40 @@ static void setup(inst_t *s, uint64_t seed)
     if (rnd() % 3 == 0) {
         dsp56k_set_bcr(d, (uint16_t)rnd());
     }
+    s_hdsp = s_frames && (seed & 16) && !s_fixed;
+    if (s_hdsp) {
+        /* hdsp.lod's SSI (esp32sgi's Indigo): its fast interrupts, RX
+           MOVEP X:$FFEF,X:(R7)+ / NOP and TX MOVEP Y:(R3),X:$FFEF / MOVE
+           N3,Y:(R3)+ (the exceptions' the same), at IPL 2 with TIE and RIE:
+           half the programs one of them otherwise: RX a long interrupt,
+           TX's second word a JMP or its first a MOVEC to M3, TX one
+           two-word move; in the external programs at times R7 in X:'s
+           alias of the code (the RX interrupt's write drops a block) */
+        uint32_t vw[8] = { 0x085FAF, 0, 0x085FAF, 0, 0x08E3EF, 0x7B5B00, 0x08E3EF, 0x7B5B00 };
+        uint16_t h = (uint16_t)(hb + 0x30);
+        switch ((seed >> 7) % 8) {
+        case 4:
+            vw[0] = 0x0D0000 | h;                       /* JSR h: NOP, NOP, RTI */
+            dsp56k_poke(d, DSP56K_P, h, 0);
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(h + 1), 0);
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(h + 2), 0x000004);
+            break;
+        case 5: vw[5] = 0x0C0000 | s_base; break;        /* JMP base */
+        case 6: vw[4] = 0x050FA3; break;                 /* MOVEC #$0F,M3 */
+        case 7: vw[4] = 0x44F400; vw[5] = 0x123456; break;      /* MOVE #>$123456,X0 */
+        default: break;
+        }
+        for (int i = 0; i < 8; i++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(0x0C + i), vw[i]);
+        }
+        if (s_ext && (seed >> 10) % 2) {
+            d->r[7] = (uint16_t)(s_base + (seed >> 11) % 0x80);
+            d->m[7] = 0xFFFF;
+        }
+        d->ipr = (uint16_t)((d->ipr & ~0x3000u) | 0x3000u);
+        d->ssi.crb |= 0xC000;
+        d->sr = (uint16_t)((d->sr & ~0x0300u) | (uint16_t)(seed >> 5) % 3u << 8);
+    }
 }
 
 /* An SSI frame from the core: an RX word from the frame's number, the TX
@@ -354,7 +394,6 @@ static void frame(void *ctx)
     s->tx_hash = (s->tx_hash ^ tx ^ (uint64_t)f << 24) * 0x100000001B3ull;
 }
 
-static bool s_frames;                                   /* (this program's SSI words from the core) */
 
 static void frames_on(inst_t *s, uint64_t seed)
 {
@@ -392,6 +431,11 @@ static void events(uint64_t end)
             s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IDLE, rnd() % 2 ? s_base + rnd() % 0x80 : 0x10000,
                                     rnd() % 3000 };
             break;
+        case 9: case 10:                                /* (hdsp.lod's: TX's second word now a JMP, now back) */
+            if (s_hdsp) {
+                s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_PPOKE, 0x11, rnd() % 2 ? 0x0C0000u | s_base : 0x7B5B00 };
+            }
+            break;
         case 8:                                         /* the machine writes a word of the code */
             if (s_ext && !s_fixed) {
                 uint32_t v = rnd() % 2 ? rnd() & 0xFFFFFF : rnd() % 2 ? 0 : 0x200013;     /* (NOP, CLR A) */
@@ -414,6 +458,7 @@ static void apply(dsp56k_t *d, const ev_t *e)
     case EV_NMI: dsp56k_nmi(d); break;
     case EV_HOST_W: dsp56k_host_write(d, (int)e->a, (uint8_t)e->b); break;
     case EV_IDLE: dsp56k_idle_until(d, e->a > 0xFFFF ? d->pc : (uint16_t)e->a, d->clk + e->b); break;
+    case EV_PPOKE: dsp56k_poke(d, DSP56K_P, (uint16_t)e->a, e->b); break;
     case EV_POKE: {                                     /* (the machine's write: the core told) */
         uint32_t *p = ((inst_t *)(void *)d)->p;
         p[e->a] = e->b;
@@ -689,6 +734,71 @@ static int baked_check(void)
     return s[0].d.a.v != s[1].d.a.v || s[0].d.insns != s[1].d.insns || s[0].d.clk != s[1].d.clk;
 }
 
+/* hdsp.lod's RX fast interrupt (MOVEP X:$FFEF,X:(R7)+) writing through X:
+ * into the code blocks were made from (192 ADD X0,A at P:$4000, R7 a
+ * modulo-63 window inside them, the frames' words ADD and SUB X0,A by
+ * turns; its TX one as well, or TDE keeps the TX interrupt due): those
+ * blocks must go, or the next run of them has the old words. The
+ * translator's run against a core without it: 0 the same */
+static void vd_frame(void *ctx)
+{
+    inst_t *i = ctx;
+    unsigned f;
+    uint32_t n = i->frames++;
+    dsp56k_ssi_slot(&i->d, n & 1 ? 0x200044 : 0x200040, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
+}
+
+static int vecdrop_check(void)
+{
+    static inst_t s[2];
+    for (int k = 0; k < 2; k++) {
+        inst_t *i = &s[k];
+        memset(i, 0, sizeof(*i));
+        dsp56k_t *d = &i->d;
+        const dsp56k_bus_t bus = { .ctx = i };
+        dsp56k_init(d, &bus);
+        dsp56k_map(d, DSP56K_X, 0, 65536, i->x);
+        dsp56k_map(d, DSP56K_Y, 0, 65536, i->y);
+        dsp56k_map(d, DSP56K_P, 0, 65536, i->p);
+        dsp56k_map(d, DSP56K_X, 0x4000, 256, i->p + 0x4000);
+        dsp56k_code_memory(d, i->p, 65536);
+        dsp56k_set_reset(d, false, 0);
+        for (int a = 0; a < 192; a++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(0x4000 + a), 0x200040);     /* ADD X0,A */
+        }
+        dsp56k_poke(d, DSP56K_P, 0x40C0, 0x0AF080);     /* JMP >$4000 */
+        dsp56k_poke(d, DSP56K_P, 0x40C1, 0x004000);
+        static const uint32_t vw[8] = { 0x085FAF, 0, 0x085FAF, 0, 0x08E3EF, 0x7B5B00, 0x08E3EF, 0x7B5B00 };
+        for (int a = 0; a < 8; a++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(0x0C + a), vw[a]);
+        }
+        d->ipr = 0x3000;                                /* (the SSI at IPL 2) */
+        d->sr = 0;
+        d->pcc = 0x1F8;
+        d->ssi.crb = 0xF000;                            /* (TE, RE, TIE, RIE) */
+        d->r[7] = 0x4040;
+        d->m[7] = 62;                                   /* (63 words: each written with the other word next time) */
+        d->m[3] = 0xBF;                                 /* (TX: Y:(R3) sent, as hdsp.lod's ring) */
+        d->x0 = 1;
+        d->pc = 0x4000;
+        dsp56k_ssi_frames(d, vd_frame, 100, 150ull << 32);
+        if (k) {
+            jit_on(d);
+        }
+        for (int n = 0; n < 200; n++) {
+            d->until = d->clk + 1000;
+            dsp56k_run(d);
+        }
+    }
+    dsp56k_jit_stats_t st;
+    dsp56k_jit_stats(&s[1].d, &st);
+    if (st.drops < 100) {
+        return -1;                                      /* (no blocks dropped so: nothing checked) */
+    }
+    return s[0].d.a.v != s[1].d.a.v || s[0].d.insns != s[1].d.insns || s[0].d.clk != s[1].d.clk ||
+           memcmp(s[0].p + 0x4000, s[1].p + 0x4000, 256 * sizeof(s[0].p[0]));
+}
+
 /* A block whose MOVECs set M0-M2 before moves use them, entered with other
  * values there (reset at its end): the moves run by the block's own code
  * (it expects what the MOVECs set: #>xxxx, #xx, from another Mn), no word
@@ -758,6 +868,11 @@ int main(int argc, char **argv)
         }
         if ((r = baked_check()) != 0) {
             printf("  FAILED: a page written by host address, then code: %s\n", r < 0 ? "no blocks" : "differs");
+            bad++;
+        }
+        if ((r = vecdrop_check()) != 0) {
+            printf("  FAILED: a fast interrupt writing code blocks were made from: %s\n",
+                   r < 0 ? "no blocks dropped" : "differs");
             bad++;
         }
         if ((r = mtrack_check()) != 0) {
