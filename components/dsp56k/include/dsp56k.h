@@ -525,3 +525,38 @@ int dsp56k_disassemble(const dsp56k_t *d, uint16_t addr, char *buf, int len);
 int dsp56k_disassemble_words(uint32_t w0, uint32_t w1, uint16_t addr, char *buf, int len);
 /* An instruction word's length in words (1 or 2) */
 int dsp56k_insn_words(uint32_t w0);
+
+#ifdef DSP56K_PATHSTAT
+/* A measurement build's counts (DSP56K_PATHSTAT): where the SSI's frames
+ * come and the host CPU's clocks dsp56k_run() spends by path (the P4's cycle
+ * counter; the host's TSC). Read and cleared by dsp56k_pathstat() */
+enum {
+    DSP56K_PS_F_BLOCK,              /* frames taken inside a block (jit_more()) */
+    DSP56K_PS_F_IDLE,               /* at the idle wait's start (dsp56k_idle_until()) */
+    DSP56K_PS_F_WAIT,               /* in WAIT/STOP */
+    DSP56K_PS_F_EDGE,               /* the PC at a block's entry (a block ran into it and left) */
+    DSP56K_PS_F_OUT,                /* the PC outside blocks */
+    DSP56K_PS_F_STEP,               /* inside step() */
+    DSP56K_PS_F_N
+};
+enum {
+    DSP56K_PS_C_RUN,                /* dsp56k_run() whole */
+    DSP56K_PS_C_FRAMES,             /* frames() between its paths (the machine's callback) */
+    DSP56K_PS_C_INT_IDLE,           /* interrupts() entered at the idle wait's start */
+    DSP56K_PS_C_INT,                /* interrupts() otherwise */
+    DSP56K_PS_C_STEP,               /* step() */
+    DSP56K_PS_C_FAST,               /* run_fast(): the blocks, words outside them, the dispatcher */
+    DSP56K_PS_C_BLOCKS,             /* of which in blocks (frames taken there too) */
+    DSP56K_PS_C_WORDS,              /* of which words outside blocks (jit_words()) */
+    DSP56K_PS_C_N
+};
+typedef struct {
+    uint64_t frames[DSP56K_PS_F_N];
+    uint64_t clocks[DSP56K_PS_C_N];
+    uint64_t runs, int_calls[2], taken[2];          /* dsp56k_run()s; interrupts() calls (idle, not) and
+                                                       interrupts taken in them */
+    uint64_t fast, masked;                          /* idle_frames(): fast interrupts by its own code; SSI
+                                                       requests it found masked */
+} dsp56k_pathstat_t;
+void dsp56k_pathstat(dsp56k_pathstat_t *out, bool clear);
+#endif

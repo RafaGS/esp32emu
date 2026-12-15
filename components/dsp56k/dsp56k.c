@@ -14,6 +14,41 @@
 #define W24         0xFFFFFFu
 #define W48         0xFFFFFFFFFFFFull
 
+#ifdef DSP56K_PATHSTAT
+static dsp56k_pathstat_t s_ps;                          /* (one DSP: the measurement's) */
+static inline uint32_t ps_clock(void)
+{
+#if defined(__riscv)
+    uint32_t c;
+    __asm__ volatile("csrr %0, cycle" : "=r"(c));
+    return c;
+#elif defined(__x86_64__) || defined(__i386__)
+    return (uint32_t)__builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+}
+static int s_ps_where = DSP56K_PS_F_STEP;              /* (where the next frames() is called from) */
+static int ps_where(const dsp56k_t *d);
+#define PS_TIME(k, call) do { int ps_k = (k); uint32_t ps_t = ps_clock(); call; \
+                              s_ps.clocks[ps_k] += (uint32_t)(ps_clock() - ps_t); } while (0)
+#define PS_COUNT(x)     ((x)++)
+#define PS_WHERE(w)     (s_ps_where = (w))
+#define PS_IDLE(d)      ((d)->idle_clk && (d)->pc == (d)->idle_pc)
+
+void dsp56k_pathstat(dsp56k_pathstat_t *out, bool clear)
+{
+    *out = s_ps;
+    if (clear) {
+        memset(&s_ps, 0, sizeof(s_ps));
+    }
+}
+#else
+#define PS_TIME(k, call) do { call; } while (0)
+#define PS_COUNT(x)     ((void)0)
+#define PS_WHERE(w)     ((void)0)
+#endif
+
 static inline int32_t sx24(uint32_t v)
 {
     return (int32_t)(v << 8) >> 8;
@@ -2584,6 +2619,7 @@ static void loop_end(dsp56k_t *d)
 static void frames(dsp56k_t *d)
 {
     while (d->clk >= d->frame_next) {
+        PS_COUNT(s_ps.frames[s_ps_where]);
         d->frame(d->bus.ctx);
         uint64_t s = d->frame_step + d->frame_frac;
         d->frame_frac = (uint32_t)s;
@@ -2614,6 +2650,7 @@ void dsp56k_ssi_frames_due(dsp56k_t *d)
     if (d->in_reset) {
         drop_frames(d);
     } else {
+        PS_WHERE(ps_where(d));
         frames(d);
     }
 }
@@ -3191,6 +3228,7 @@ static int step(dsp56k_t *d)
     uint64_t start = d->clk;
     bool taken = false, none = false;                   /* (an interrupt taken; arbitration found none) */
     if (d->clk >= d->frame_next && !d->in_vector) {
+        PS_WHERE(DSP56K_PS_F_STEP);
         frames(d);                                      /* (the SSI's frame: never between a vector's words) */
     }
 again:
@@ -3307,6 +3345,10 @@ int dsp56k_step(dsp56k_t *d)
  * short way goes on */
 static void interrupts(dsp56k_t *d)
 {
+#ifdef DSP56K_PATHSTAT
+    int ps_k = !PS_IDLE(d);
+    s_ps.int_calls[ps_k]++;
+#endif
     if (d->idle_clk && d->pc != d->idle_pc) {
         step(d);                                        /* (an idle wait declared, the loop elsewhere) */
         return;
@@ -3330,6 +3372,7 @@ static void interrupts(dsp56k_t *d)
             return;
         }
         take_interrupt(d, src);
+        PS_COUNT(s_ps.taken[ps_k]);
         d->attn = true;                                 /* (the next arbitration after it) */
         for (;;) {
             uint16_t at = d->pc;
@@ -3375,6 +3418,181 @@ static void interrupts(dsp56k_t *d)
 }
 
 
+/* The idle wait's frames (dsp56k_run() with the PC at a machine's waiting
+ * loop, dsp56k_idle_until(): IRIX's hdsp.lod waits there between its rounds,
+ * and ~85% of the SSI's frames come to it, each two fast interrupts: ~1,430
+ * P4 clocks a frame through dsp56k_run() and interrupts(), 2026-12-14): what
+ * they would do, frame after frame without going back to the run's loop,
+ * while nothing but the SSI's requests is due and the fast interrupts' words
+ * are a MOVEP between the SSI's data register (X:$FFEF) and X:/Y: memory by
+ * register indirect, then a NOP or a move between a register and X:/Y:
+ * memory by register indirect without an ALU operation (hdsp.lod's receive
+ * and transmit), their memory on mapped pages (no bus callback: so between
+ * two frames only those words change the requests, taking the SSI's away,
+ * and nothing changes the run's end or the next event). The requests are
+ * looked at in full once a frame, the SSI's flags between its interrupts.
+ * Anything else (another request, other words or memory, the run's end, the
+ * SCI timer's tick, a frame between a vector's words) goes on in
+ * interrupts(), step() or dsp56k_run() as it would have */
+static void idle_frames(dsp56k_t *d)
+{
+    const uint32_t ssi = 1u << SRC_SSI_RX | 1u << SRC_SSI_TX;
+    for (;;) {
+        /* (as at interrupts()'s start, the PC at the waiting loop) */
+        uint32_t r = requests(d);
+        if (r & LEVEL3_SOURCES) {
+            interrupts(d);                              /* (arbitrate()'s first) */
+            return;
+        }
+        if (r && d->lvl_ipr != d->ipr) {
+            levels(d);                                  /* (as arbitrate(): only with a request) */
+        }
+        unsigned mask = (d->sr >> 8) & 3;
+        uint32_t open = (mask <= 2 ? d->lvl[2] : 0) | (mask <= 1 ? d->lvl[1] : 0) | (mask == 0 ? d->lvl[0] : 0);
+        if (r & open & ~ssi) {
+            interrupts(d);                              /* (another source arbitrate() would see) */
+            return;
+        }
+        uint64_t ev = next_event(d);                    /* (until the next frame: nothing below moves it) */
+        for (;;) {
+            /* the SSI's requests (requests()'s; no overrun or underrun can
+               come before the next frame) at a level the mask lets through */
+            uint32_t c = 0;
+            if ((d->ssi.crb & SSI_RIE) && (d->ssi.sr & SSISR_RDF)) {
+                c = 1u << SRC_SSI_RX;
+            }
+            if ((d->ssi.crb & SSI_TIE) && (d->ssi.sr & SSISR_TDE)) {
+                c |= 1u << SRC_SSI_TX;
+            }
+            c &= open;
+            int src = -1;
+            for (int l = 2; c && l >= (int)mask; l--) {
+                uint32_t cl = c & d->lvl[l];
+                if (cl) {
+                    src = (cl & 1u << SRC_SSI_RX) ? SRC_SSI_RX : SRC_SSI_TX;  /* (first_in_order()'s) */
+                    break;
+                }
+            }
+            d->attn = false;
+            if (src < 0) {
+                break;
+            }
+            /* the vector's words: the forms above on mapped pages, else
+               interrupts() takes it */
+            uint16_t vec = (uint16_t)(src * 2);
+            const uint32_t *p = d->fpage[0];
+            if (!p) {
+                interrupts(d);
+                return;
+            }
+            uint32_t w0 = p[vec], w1 = p[vec + 1];
+            uint32_t *e0 = &d->ops[op_index(d, vec)], *e1 = &d->ops[op_index(d, (uint16_t)(vec + 1))];
+            if ((*e0 ^ w0) & W24) {
+                *e0 = decode(w0);                       /* (as exec_word() would) */
+            }
+            if ((*e1 ^ w1) & W24) {
+                *e1 = decode(w1);
+            }
+            unsigned h1 = *e1 >> 24;
+            if (*e0 >> 24 != H_MOVEP_PM || (w0 & 0x3F) != 0x2F ||
+                !(h1 == H_NOP || ((h1 == H_EAR_LD || h1 == H_EAR_ST) && !(w1 & 0xFF)))) {
+                interrupts(d);
+                return;
+            }
+            /* the first word's address and Rn after it (ea_rn()'s), the
+               second's; both on mapped pages */
+            unsigned mmm0 = (w0 >> 11) & 7, rn0 = (w0 >> 8) & 7;
+            int ms = (w0 >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+            uint16_t a0 = d->r[rn0], r0 = mmm0 == 4 ? a0 :
+                          agu_update(d, (int)rn0, (mmm0 & 2) ? 1 : d->n[rn0], !(mmm0 & 1));
+            if (!((w0 & 0x8000) ? d->rpage[ms][a0 >> 8] : d->wpage[ms][a0 >> 8])) {
+                interrupts(d);
+                return;
+            }
+            if (h1 != H_NOP) {
+                unsigned rn1 = (w1 >> 8) & 7;
+                uint16_t a1 = rn1 == rn0 ? r0 : d->r[rn1];
+                int sp1 = (int)((w1 >> 19) & 1);
+                if (!(h1 == H_EAR_LD ? d->rpage[sp1][a1 >> 8] : d->wpage[sp1][a1 >> 8])) {
+                    interrupts(d);
+                    return;
+                }
+            }
+            /* take_interrupt()'s */
+            PS_COUNT(s_ps.fast);
+            uint32_t bit = 1u << src;
+            d->vec_ipl = (uint8_t)((d->lvl[2] & bit) ? 2 : (d->lvl[1] & bit) ? 1 : (d->lvl[0] & bit) ? 0 : 3);
+            d->pending &= ~bit;
+            d->vec_return = d->pc;
+            d->vec_addr = vec;
+            d->vec_long = false;
+            d->wait_state = 0;
+            d->attn = true;
+            unsigned fws = d->fws[0];
+            /* the first word (H_MOVEP_PM's code) */
+            d->in_vector = 1;
+            d->pc = (uint16_t)(vec + 1);
+            d->cyc = 2u + fws;
+            d->r[rn0] = r0;
+            if (w0 & 0x8000) {
+                periph_write(d, 0xFFEF, mem_read(d, ms, a0));
+            } else {
+                mem_write_q(d, ms, a0, periph_read(d, 0xFFEF));
+            }
+            d->cyc += 2;
+            d->insns++;
+            d->clk += d->cyc;
+            d->spin = false;
+            d->in_vector = 2;
+            if (d->clk >= ev) {                         /* (REP, WAIT, OMR's delays: none, as before) */
+                step(d);                                /* (the second word as step() would: at once) */
+                return;
+            }
+            /* the second word */
+            d->pc = (uint16_t)(vec + 2);
+            d->cyc = 2u + fws;
+            if (h1 == H_EAR_LD) {
+                ea_move(d, w1, H_EAR_LD);
+            } else if (h1 == H_EAR_ST) {
+                ea_move(d, w1, H_EAR_ST);
+            }
+            d->insns++;
+            d->clk += d->cyc;
+            d->spin = false;
+            d->pc = d->vec_return;                      /* a fast interrupt's end */
+            d->in_vector = 0;
+            if (d->clk >= d->until || d->clk >= ev) {
+                return;                                 /* (as interrupts(): the rest these words can't change) */
+            }
+        }
+#ifdef DSP56K_PATHSTAT
+        if (r & ssi) {
+            s_ps.masked++;
+        }
+#endif
+        /* interrupts()'s idle wait, then dsp56k_run()'s loop: the next
+           frame, and back here as its loop would come */
+        if (d->clk >= d->idle_clk || d->a.v != d->idle_a) {
+            d->idle_clk = 0;                            /* reached, or A changed: the loop runs */
+            return;
+        }
+        uint64_t to = d->until < d->idle_clk ? d->until : d->idle_clk;
+        if (ev < to) {
+            to = ev;
+        }
+        d->clk = to;
+        d->attn = true;
+        if (d->clk >= d->until || d->clk < d->frame_next || d->in_reset || d->clk >= d->next_timer) {
+            return;
+        }
+        PS_WHERE(DSP56K_PS_F_IDLE);
+        frames(d);
+        if (d->in_reset) {
+            return;
+        }
+    }
+}
+
 /* The short way: instructions while nothing needs the full step, up to the
  * run's end or the SCI timer's tick (attn: the machine's dsp56k_end_run()
  * too) */
@@ -3408,27 +3626,39 @@ int dsp56k_fast_step(dsp56k_t *d)
  * attn (dsp56k.h) */
 void dsp56k_run(dsp56k_t *d)
 {
+#ifdef DSP56K_PATHSTAT
+    uint32_t ps_run = ps_clock();
+    s_ps.runs++;
+#endif
     d->attn = true;                                     /* (the machine may have changed anything) */
     while (d->clk < d->until) {
         if (d->clk >= d->frame_next && !d->in_reset && !d->in_vector) {
-            frames(d);                                  /* (the SSI's frame: as the machine between runs) */
+            PS_WHERE(ps_where(d));
+            PS_TIME(DSP56K_PS_C_FRAMES, frames(d));     /* (the SSI's frame: as the machine between runs) */
         }
         if (d->attn || d->clk >= d->next_timer) {
             if (d->in_reset) {
                 d->clk = d->until;
                 drop_frames(d);
-                return;
+                break;
             }
             if (!d->in_vector && !d->rep_count && !d->wait_state && !d->omr_data_delay && !d->omr_fetch_delay &&
                 !(d->sr & DSP56K_T) && d->clk < d->next_timer && !d->reference) {
-                interrupts(d);                          /* (the common case: interrupts, the idle wait) */
+                if (d->idle_clk && d->pc == d->idle_pc) {
+                    PS_TIME(DSP56K_PS_C_INT_IDLE, idle_frames(d));  /* (the idle wait and its frames) */
+                } else {
+                    PS_TIME(DSP56K_PS_C_INT, interrupts(d));        /* (the common case: interrupts) */
+                }
             } else {
-                step(d);
+                PS_TIME(DSP56K_PS_C_STEP, step(d));
             }
         } else {
-            run_fast(d);
+            PS_TIME(DSP56K_PS_C_FAST, run_fast(d));
         }
     }
+#ifdef DSP56K_PATHSTAT
+    s_ps.clocks[DSP56K_PS_C_RUN] += (uint32_t)(ps_clock() - ps_run);
+#endif
 }
 
 /* ======================================================================
@@ -3513,5 +3743,27 @@ int dsp56k_jit_step(dsp56k_t *d)
 {
     (void)d;
     return -1;
+}
+#endif
+
+#ifdef DSP56K_PATHSTAT
+/* Where the core is as a frame comes (dsp56k_pathstat_t's frames) */
+static int ps_where(const dsp56k_t *d)
+{
+    if (PS_IDLE(d)) {
+        return DSP56K_PS_F_IDLE;
+    }
+    if (d->wait_state) {
+        return DSP56K_PS_F_WAIT;
+    }
+#ifdef DSP56K_JIT
+    if (d->jit) {
+        const jit_page_t *pg = d->jit->page[d->pc >> 8];
+        if (pg && pg->blk[d->pc & 255].entry) {
+            return DSP56K_PS_F_EDGE;
+        }
+    }
+#endif
+    return DSP56K_PS_F_OUT;
 }
 #endif

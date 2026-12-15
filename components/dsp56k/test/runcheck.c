@@ -18,7 +18,15 @@
  * each frame's clock either way) instead of outside events; the words sent
  * are compared too; half of those have hdsp.lod's SSI vectors (esp32sgi's
  * Indigo: fast interrupts at IPL 2, TIE and RIE on, now and then one of
- * them a long interrupt, a jump or a MOVEC, or rewritten by the machine).
+ * them a long interrupt, a jump or a MOVEC, or rewritten by the machine;
+ * a second word that loads a register, TX's MOVEP to TSR, the mask 3; the
+ * variants by a hash of the seed: until 2026-12-14 by its bits 7 and up,
+ * which the default run's seeds 1-300 never set). Half of those are
+ * mostly the machine's idle wait (dsp56k.c's idle_frames()): long waits
+ * where the PC is, the SCI timer on with a short period and a vector that
+ * keeps SSISR (the order of its interrupt and the SSI's shows), half with
+ * no host interface or IRQ requests, half with the SSI at IPL 0 below the
+ * SCI's IPL 2, mask 0, and half with the frames on the timer's ticks.
  *
  * Every third program lies in external P: memory across a page's end (the
  * code memory: dsp56k_code_memory()), $0BC0-$0C40 in operating mode 0 or
@@ -52,6 +60,8 @@
  * baked_check() (a page a block writes by address, later code),
  * mtrack_check() (M0-M2 as a block's MOVECs set them: no word handed over),
  * vecdrop_check() (a fast interrupt writes code blocks were made from).
+ * Both builds: idlebus_check() (the idle wait's fast interrupts with their
+ * memory through the bus: one writing the IPR, one whose write raises IRQA).
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -123,6 +133,14 @@ static bool s_fixed;                                    /* (the fixed external p
 static bool s_frames;                                   /* (this program's SSI words from the core) */
 static bool s_hdsp;                                     /* (... with hdsp.lod's vectors, or one of setup()'s
                                                            variants) */
+static bool s_idlerun;                                  /* (... mostly the machine's idle wait, the SCI timer on) */
+
+/* A program's variants by a hash of its seed (the runs' seeds start at 1:
+ * their high bits are all 0) */
+static uint32_t variant(uint64_t seed)
+{
+    return (uint32_t)((seed * 0xD6E8FEB86659FD93ull) >> 32);
+}
 static uint16_t s_base;                                 /* (its first word: $0100, or $0BC0/$09C0 external) */
 
 /* Y:$FF00-$FFFF: memory, but through the bus; a write to $FFF0-$FFFF ends
@@ -347,6 +365,8 @@ static void setup(inst_t *s, uint64_t seed)
         dsp56k_set_bcr(d, (uint16_t)rnd());
     }
     s_hdsp = s_frames && (seed & 16) && !s_fixed;
+    uint32_t hv = variant(seed);
+    s_idlerun = s_hdsp && (hv & 1);
     if (s_hdsp) {
         /* hdsp.lod's SSI (esp32sgi's Indigo): its fast interrupts, RX
            MOVEP X:$FFEF,X:(R7)+ / NOP and TX MOVEP Y:(R3),X:$FFEF / MOVE
@@ -354,10 +374,16 @@ static void setup(inst_t *s, uint64_t seed)
            half the programs one of them otherwise: RX a long interrupt,
            TX's second word a JMP or its first a MOVEC to M3, TX one
            two-word move; in the external programs at times R7 in X:'s
-           alias of the code (the RX interrupt's write drops a block) */
+           alias of the code (the RX interrupt's write drops a block). And
+           now and then a second word that loads a register (RX's MOVE
+           X:(R0)+,X0, TX's MOVE Y:(R3)+,N3) or TX's MOVEP to TSR instead
+           (dsp56k.c's idle_frames() takes the first, not the second), RX by
+           (R7)+N7; the mask now and then 3 (the SSI's IPL 2 masked), TIE or
+           RIE off, RX writing into the peripherals (X:$FFF8-$FFFF) or TX's
+           moves through the bus (Y:$FFF0-$FFFF) */
         uint32_t vw[8] = { 0x085FAF, 0, 0x085FAF, 0, 0x08E3EF, 0x7B5B00, 0x08E3EF, 0x7B5B00 };
         uint16_t h = (uint16_t)(hb + 0x30);
-        switch ((seed >> 7) % 8) {
+        switch ((hv >> 1) % 8) {
         case 4:
             vw[0] = 0x0D0000 | h;                       /* JSR h: NOP, NOP, RTI */
             dsp56k_poke(d, DSP56K_P, h, 0);
@@ -369,16 +395,56 @@ static void setup(inst_t *s, uint64_t seed)
         case 7: vw[4] = 0x44F400; vw[5] = 0x123456; break;      /* MOVE #>$123456,X0 */
         default: break;
         }
+        switch ((hv >> 4) % 4) {
+        case 1: vw[5] = 0x7BDB00; break;                 /* MOVE Y:(R3)+,N3 */
+        case 2: vw[4] = 0x08E3EE; break;                 /* MOVEP Y:(R3),X:$FFEE (TSR) */
+        case 3: vw[1] = 0x44D800; break;                 /* MOVE X:(R0)+,X0 */
+        default: break;
+        }
+        if ((hv >> 28) % 4 == 1) {
+            vw[0] = vw[2] = 0x084FAF;                   /* MOVEP X:$FFEF,X:(R7)+N7 */
+        }
         for (int i = 0; i < 8; i++) {
             dsp56k_poke(d, DSP56K_P, (uint16_t)(0x0C + i), vw[i]);
         }
-        if (s_ext && (seed >> 10) % 2) {
-            d->r[7] = (uint16_t)(s_base + (seed >> 11) % 0x80);
+        if (s_ext && (hv >> 6) % 2) {
+            d->r[7] = (uint16_t)(s_base + (hv >> 8) % 0x80);
             d->m[7] = 0xFFFF;
         }
         d->ipr = (uint16_t)((d->ipr & ~0x3000u) | 0x3000u);
         d->ssi.crb |= 0xC000;
-        d->sr = (uint16_t)((d->sr & ~0x0300u) | (uint16_t)(seed >> 5) % 3u << 8);
+        switch ((hv >> 23) % 8) {                       /* (memory the vectors' words reach by the bus) */
+        case 1: d->r[7] = 0xFFF8; d->m[7] = 7; break;  /* (RX writing into the peripherals, X:$FFF8-$FFFF) */
+        case 2: d->r[3] = 0xFFF0; d->m[3] = 15; break; /* (TX's moves in Y:$FFF0-$FFFF: bus_write()) */
+        default: break;
+        }
+        switch ((hv >> 26) % 4) {
+        case 1: d->ssi.crb &= (uint16_t)~0x4000u; break; /* (TIE off) */
+        case 2: d->ssi.crb &= (uint16_t)~0x8000u; break; /* (RIE off) */
+        default: break;
+        }
+        d->sr = (uint16_t)((d->sr & ~0x0300u) | (uint16_t)((hv >> 15) % 8 == 0 ? 3u : (hv >> 7) % 3u) << 8);
+        if (s_idlerun) {
+            /* mostly idle waits (events()), the SCI timer's ticks among the
+               frames (frames_on(): now and then on the same clocks) */
+            d->pcc |= 7;
+            if ((hv >> 21) % 2) {
+                d->hi.hcr = 0;                          /* (no host interface's requests) */
+                d->ipr &= ~0x003Fu;                     /* (IRQA and IRQB off) */
+            }
+            if ((hv >> 22) % 2) {
+                d->ipr = (uint16_t)((d->ipr & ~0xF000u) | 0xD000u);  /* (the SSI at IPL 0, the SCI at 2: its
+                                                                        timer before the SSI's words) */
+                d->sr &= (uint16_t)~0x0300u;
+            }
+            d->sci.scr = 0x2000;
+            dsp56k_poke(d, DSP56K_P, 0x1C, 0x085EAE);  /* (its vector MOVEP X:$FFEE,X:(R6)+ / NOP: SSISR
+                                                           kept, so the order of the timer's and the SSI's
+                                                           interrupts shows) */
+            dsp56k_poke(d, DSP56K_P, 0x1D, 0);
+            d->sci.sccr = (uint16_t)(2 + (hv >> 18) % 4);
+            d->next_timer = d->clk + 64u * (d->sci.sccr + 1);
+        }
     }
 }
 
@@ -401,7 +467,12 @@ static void frames_on(inst_t *s, uint64_t seed)
     s->tx_hash = 0;
     if (s_frames) {
         s->d.bus.ctx = s;
-        dsp56k_ssi_frames(&s->d, frame, 100 + seed % 200, ((uint64_t)(150 + seed % 120) << 32) | (uint32_t)(seed * 0x9E3779B9u));
+        if (s_idlerun && (variant(seed) >> 20) % 2) {   /* (on the SCI timer's ticks) */
+            dsp56k_ssi_frames(&s->d, frame, s->d.next_timer, (uint64_t)(64u * (s->d.sci.sccr + 1)) << 32);
+        } else {
+            dsp56k_ssi_frames(&s->d, frame, 100 + seed % 200,
+                              ((uint64_t)(150 + seed % 120) << 32) | (uint32_t)(seed * 0x9E3779B9u));
+        }
     }
 }
 
@@ -424,6 +495,11 @@ static void events(uint64_t end)
         case 2: if (rnd() % 8 == 0 && !s_fixed) s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_NMI, 0, 0 }; break;
         case 3: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_HOST_W, rnd() % 8, rnd() & 0xFF }; break;
         case 4: s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_HOST_R, rnd() % 8, 0 }; break;
+        case 11: case 12: case 13: case 14: case 15: case 16:
+            if (s_idlerun) {                            /* (mostly where it is, long) */
+                s_ev[s_nev++] = (ev_t){ t + rnd() % 100, EV_IDLE, 0x10000, 1000 + rnd() % 3000 };
+            }
+            break;
         case 5: case 6: case 7:                         /* the machine's idle wait: a loop head or where it is */
             if (s_fixed) {
                 break;                                  /* (the fixed program's A settles: a wait would pass its time) */
@@ -635,6 +711,91 @@ static void debug(uint64_t seed)
            (unsigned long long)s_b.d.clk, s_b.d.sr, s_b.d.sp, s_b.d.la, s_b.d.lc,
            (unsigned long long)dsp56k_acc(&s_b.d, 0) & 0xFFFFFFFFFFFFFFull,
            (unsigned long long)dsp56k_acc(&s_b.d, 1) & 0xFFFFFFFFFFFFFFull);
+}
+
+/* idle_frames() (dsp56k.c) with a vector's memory through the bus: which 0,
+ * RX writes into the IPR (X:$FFFF, R7's first) the value 0: the SSI's
+ * requests off, its TX not taken in that frame; which 1, TX's first word
+ * reads Y:(R2), its second writes Y:$FFF8 through the bus, whose callback
+ * raises IRQA (an edge, IPL 2: a write to any of Y:$FF00-$FFFF), whose
+ * vector keeps SSISR: taken before the next frame; which 2, TX's first word
+ * by (R3)+ from Y:$FEFF, the last mapped word, its second by (R3) onto the
+ * bus. By steps on the reference core and by dsp56k_run(), the idle wait at
+ * the PC all the time: 0 if they agree (differs()) */
+static uint32_t ib_read(void *ctx, int space, uint16_t a)
+{
+    inst_t *i = ctx;
+    return space == DSP56K_Y ? i->y[a] : space == DSP56K_X ? i->x[a] : i->p[a];
+}
+
+static void ib_write(void *ctx, int space, uint16_t a, uint32_t v)
+{
+    inst_t *i = ctx;
+    if (space == DSP56K_Y && a >= 0xFF00) {
+        dsp56k_set_irqa(&i->d, true);                   /* (the falling edge latched) */
+        dsp56k_set_irqa(&i->d, false);
+    }
+    if (space == DSP56K_Y) {
+        i->y[a] = v;
+    }
+}
+
+static void ib_frame(void *ctx)
+{
+    inst_t *i = ctx;
+    unsigned f;
+    uint32_t n = i->frames++;
+    uint32_t tx = dsp56k_ssi_slot(&i->d, n * 0x10101u & 0xFFFFFF, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
+    i->tx_hash = (i->tx_hash ^ tx ^ (uint64_t)f << 24) * 0x100000001B3ull;
+}
+
+static int idlebus_check(int which)
+{
+    inst_t *s[2] = { &s_a, &s_b };
+    for (int k = 0; k < 2; k++) {
+        inst_t *i = s[k];
+        memset(i, 0, sizeof(*i));
+        dsp56k_t *d = &i->d;
+        const dsp56k_bus_t bus = { .read = ib_read, .write = ib_write, .ctx = i };
+        dsp56k_init(d, &bus);
+        dsp56k_map(d, DSP56K_X, 0, 65536, i->x);
+        dsp56k_map(d, DSP56K_Y, 0, 65536, i->y);
+        dsp56k_map(d, DSP56K_P, 0, 65536, i->p);
+        dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);    /* (Y:$FFxx through the bus) */
+        dsp56k_set_reset(d, false, 0);
+        uint32_t vw[8] = { 0x085FAF, 0, 0x085FAF, 0, 0x08E3EF, 0x7B5B00, 0x08E3EF, 0x7B5B00 };
+        if (which == 1) {
+            vw[4] = vw[6] = 0x08E2EF;                   /* MOVEP Y:(R2),X:$FFEF */
+            vw[5] = vw[7] = 0x7B6300;                   /* MOVE N3,Y:(R3) */
+        } else if (which == 2) {
+            vw[4] = vw[6] = 0x08DBEF;                   /* MOVEP Y:(R3)+,X:$FFEF */
+            vw[5] = vw[7] = 0x7B6300;
+        }
+        for (int a = 0; a < 8; a++) {
+            dsp56k_poke(d, DSP56K_P, (uint16_t)(0x0C + a), vw[a]);
+        }
+        dsp56k_poke(d, DSP56K_P, 0x08, 0x085EAE);       /* IRQA: MOVEP X:$FFEE,X:(R6)+ / NOP */
+        dsp56k_poke(d, DSP56K_P, 0x100, 0x0C0100);      /* JMP $100 (the waiting loop) */
+        d->ipr = 0x3007;                                /* (the SSI at IPL 2, IRQA at IPL 2 by edges) */
+        d->sr = 0;
+        d->pcc = 0x1F8;
+        d->ssi.crb = 0xF000;                            /* (TE, RE, TIE, RIE) */
+        d->r[6] = 0x0200;
+        d->r[7] = which == 0 ? 0xFFFF : 0x0400;         /* (0: RX's first word into the IPR: 0, frame 0's) */
+        d->r[2] = 0x0300;
+        d->r[3] = which == 1 ? 0xFFF8 : which == 2 ? 0xFEFF : 0x0300;
+        d->pc = 0x100;
+        d->reference = k == 0;
+        dsp56k_ssi_frames(d, ib_frame, 100, 150ull << 32);
+        dsp56k_idle_until(d, 0x100, 1u << 30);
+        if (k) {
+            jit_on(d);
+        }
+    }
+    s_nev = 0;
+    go(&s_a.d, 6000, 1);
+    go(&s_b.d, 6000, 0);
+    return differs() != NULL || s_a.frames < 30;
 }
 
 #ifdef DSP56K_JIT
@@ -881,6 +1042,14 @@ int main(int argc, char **argv)
         }
     }
 #endif
+    for (int w = 0; w < 3; w++) {
+        if (idlebus_check(w)) {
+            static const char *const what[3] = { "writing the IPR", "writing through the bus (IRQA)",
+                                                 "stepping onto the bus" };
+            printf("  FAILED: the idle wait's vector %s: %s\n", what[w], differs() ? differs() : "too few frames");
+            bad++;
+        }
+    }
     for (int k = 0; k < n; k++) {
         uint64_t seed = seed0 + (uint64_t)k;
         uint64_t end = 20000 + (seed % 5) * 20000;

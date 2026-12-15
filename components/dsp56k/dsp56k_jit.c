@@ -417,7 +417,8 @@ static void jit_run(dsp56k_t *d)
                     uint32_t i0 = d->insns;
                     d->insns -= b->k0;                  /* (its exits count from the block's first word) */
                     j->clk0 = clk;
-                    int32_t left = enter(j, d, b->entry);
+                    int32_t left;
+                    PS_TIME(DSP56K_PS_C_BLOCKS, left = enter(j, d, b->entry));
                     clk = j->clk0 + (uint32_t)(j->budget - left);  /* (jit_more() may have moved the start) */
                     d->clk = clk;
                     stop = d->until < next_event(d) ? d->until : next_event(d);
@@ -441,7 +442,7 @@ static void jit_run(dsp56k_t *d)
                 continue;
             }
         }
-        clk = jit_words(d, clk, stop);
+        PS_TIME(DSP56K_PS_C_WORDS, clk = jit_words(d, clk, stop));
     } while (!d->attn && clk < stop);
 }
 
@@ -476,6 +477,7 @@ static __attribute__((aligned(4))) int32_t jit_more(dsp56k_t *d, uint32_t at, in
     }
     d->clk = clk;
     d->pc = (uint16_t)at;
+    PS_WHERE(DSP56K_PS_F_BLOCK);
     frames(d);
     uint64_t stop = d->until < next_event(d) ? d->until : next_event(d);
     if (d->attn || stop <= clk) {
