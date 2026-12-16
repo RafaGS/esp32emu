@@ -404,6 +404,11 @@ static void setup(inst_t *s, uint64_t seed)
         if ((hv >> 28) % 4 == 1) {
             vw[0] = vw[2] = 0x084FAF;                   /* MOVEP X:$FFEF,X:(R7)+N7 */
         }
+        if (vw[5] == 0x7B5B00 && (hv >> 30) % 4 == 1) {
+            vw[5] = vw[7] = 0x6B5B00;                   /* MOVE R3,Y:(R3)+ (read before the update) */
+        } else if (vw[5] == 0x7B5B00 && (hv >> 30) % 4 == 2) {
+            vw[5] = vw[7] = 0x6BDB00;                   /* MOVE Y:(R3)+,R3 (written after it) */
+        }
         for (int i = 0; i < 8; i++) {
             dsp56k_poke(d, DSP56K_P, (uint16_t)(0x0C + i), vw[i]);
         }
@@ -720,8 +725,13 @@ static void debug(uint64_t seed)
  * raises IRQA (an edge, IPL 2: a write to any of Y:$FF00-$FFFF), whose
  * vector keeps SSISR: taken before the next frame; which 2, TX's first word
  * by (R3)+ from Y:$FEFF, the last mapped word, its second by (R3) onto the
- * bus. By steps on the reference core and by dsp56k_run(), the idle wait at
- * the PC all the time: 0 if they agree (differs()) */
+ * bus; which 3 (2026-12-16), RX's first word writes itself: mode 3, P:'s
+ * first page external and X:$4000-$40FF its alias, RX MOVEP
+ * X:$FFEF,X:(R7) with R7 at $400C and its words that MOVEP into Y:, so
+ * from the second frame on RX writes Y:$400C; which 4, TX's second word
+ * MOVE R3,Y:(R3)+ (R3 read before its update); which 5, MOVE Y:(R3)+,R3
+ * (written after it). By steps on the reference core and by dsp56k_run(),
+ * the idle wait at the PC all the time: 0 if they agree (differs()) */
 static uint32_t ib_read(void *ctx, int space, uint16_t a)
 {
     inst_t *i = ctx;
@@ -740,12 +750,15 @@ static void ib_write(void *ctx, int space, uint16_t a, uint32_t v)
     }
 }
 
+static uint32_t s_ib_rx;                                /* (the RX words, 0: n * $10101) */
+
 static void ib_frame(void *ctx)
 {
     inst_t *i = ctx;
     unsigned f;
     uint32_t n = i->frames++;
-    uint32_t tx = dsp56k_ssi_slot(&i->d, n * 0x10101u & 0xFFFFFF, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
+    uint32_t rx = s_ib_rx ? s_ib_rx : n * 0x10101u & 0xFFFFFF;
+    uint32_t tx = dsp56k_ssi_slot(&i->d, rx, DSP56K_SSI_RX_VALID | DSP56K_SSI_FIRST, &f);
     i->tx_hash = (i->tx_hash ^ tx ^ (uint64_t)f << 24) * 0x100000001B3ull;
 }
 
@@ -762,8 +775,26 @@ static int idlebus_check(int which)
         dsp56k_map(d, DSP56K_Y, 0, 65536, i->y);
         dsp56k_map(d, DSP56K_P, 0, 65536, i->p);
         dsp56k_map(d, DSP56K_Y, 0xFF00, 256, NULL);    /* (Y:$FFxx through the bus) */
-        dsp56k_set_reset(d, false, 0);
+        if (which == 3) {
+            dsp56k_map(d, DSP56K_X, 0x4000, 256, i->p); /* (X:$4000-$40FF: P:'s first page) */
+        }
+        dsp56k_set_reset(d, false, which == 3 ? 3 : 0);
+        if (which == 3) {
+            dsp56k_set_bcr(d, 0);                       /* (no wait states: the vectors' words in time) */
+        }
         uint32_t vw[8] = { 0x085FAF, 0, 0x085FAF, 0, 0x08E3EF, 0x7B5B00, 0x08E3EF, 0x7B5B00 };
+        s_ib_rx = 0;
+        if (which == 3) {
+            vw[0] = vw[2] = 0x0867AF;                   /* MOVEP X:$FFEF,X:(R7) */
+            s_ib_rx = 0x0867EF;                         /* (MOVEP X:$FFEF,Y:(R7)) */
+        } else if (which == 4) {
+            vw[5] = vw[7] = 0x6B5B00;                   /* MOVE R3,Y:(R3)+ */
+        } else if (which == 5) {
+            vw[5] = vw[7] = 0x6BDB00;                   /* MOVE Y:(R3)+,R3 */
+            for (int a = 0x300; a < 0x400; a++) {
+                i->y[a] = (uint32_t)(0x300 + (a * 7 + 3) % 0x100);    /* (R3 jumping about Y:$0300-$03FF) */
+            }
+        }
         if (which == 1) {
             vw[4] = vw[6] = 0x08E2EF;                   /* MOVEP Y:(R2),X:$FFEF */
             vw[5] = vw[7] = 0x7B6300;                   /* MOVE N3,Y:(R3) */
@@ -781,7 +812,8 @@ static int idlebus_check(int which)
         d->pcc = 0x1F8;
         d->ssi.crb = 0xF000;                            /* (TE, RE, TIE, RIE) */
         d->r[6] = 0x0200;
-        d->r[7] = which == 0 ? 0xFFFF : 0x0400;         /* (0: RX's first word into the IPR: 0, frame 0's) */
+        d->r[7] = which == 0 ? 0xFFFF : which == 3 ? 0x400C : 0x0400;  /* (0: RX's first word into the IPR: 0,
+                                                                          frame 0's; 3: into itself) */
         d->r[2] = 0x0300;
         d->r[3] = which == 1 ? 0xFFF8 : which == 2 ? 0xFEFF : 0x0300;
         d->pc = 0x100;
@@ -795,6 +827,9 @@ static int idlebus_check(int which)
     s_nev = 0;
     go(&s_a.d, 6000, 1);
     go(&s_b.d, 6000, 0);
+    if (which == 3 && (s_a.p[0x0C] != 0x0867EF || s_b.p[0x0C] != 0x0867EF || !s_a.y[0x400C])) {
+        return 1;                                       /* (RX didn't write itself, or not into Y: after) */
+    }
     return differs() != NULL || s_a.frames < 30;
 }
 
@@ -1042,10 +1077,11 @@ int main(int argc, char **argv)
         }
     }
 #endif
-    for (int w = 0; w < 3; w++) {
+    for (int w = 0; w < 6; w++) {
         if (idlebus_check(w)) {
-            static const char *const what[3] = { "writing the IPR", "writing through the bus (IRQA)",
-                                                 "stepping onto the bus" };
+            static const char *const what[6] = { "writing the IPR", "writing through the bus (IRQA)",
+                                                 "stepping onto the bus", "writing itself",
+                                                 "storing its own Rn", "loading its own Rn" };
             printf("  FAILED: the idle wait's vector %s: %s\n", what[w], differs() ? differs() : "too few frames");
             bad++;
         }

@@ -3434,9 +3434,61 @@ static void interrupts(dsp56k_t *d)
  * Anything else (another request, other words or memory, the run's end, the
  * SCI timer's tick, a frame between a vector's words) goes on in
  * interrupts(), step() or dsp56k_run() as it would have */
+/* An SSI vector as idle_frames() runs it, worked out at its first frame in
+ * a call and its words compared again at each (2026-12-16: the forms
+ * checked and the fields taken out of the words at every frame were ~40% of
+ * its RISC-V instructions on the Tab5) */
+typedef struct {
+    const uint32_t *page;               /* the fetch page the words were read from (fpage[0]) */
+    uint32_t w0, w1;
+    uint8_t ok;
+    uint8_t ipl;                        /* take_interrupt()'s level for the source */
+    uint8_t rn0, mmm0, ms0, to_ssi;     /* the MOVEP: Rn, its mode, X/Y, memory to the SSI (else the SSI to memory) */
+    uint8_t h1, rn1, mmm1, sp1, code1;  /* the second word: H_NOP, H_EAR_LD or H_EAR_ST; its Rn, mode, space,
+                                           register */
+} idle_vec_t;
+
+/* The vector's words at `vec` checked as the forms idle_frames() takes (the
+ * decoded forms brought up to date as exec_word() would); false: not one */
+static bool idle_vec_plan(dsp56k_t *d, idle_vec_t *v, const uint32_t *p, uint16_t vec, int src)
+{
+    uint32_t w0 = p[vec], w1 = p[vec + 1];
+    uint32_t *e0 = &d->ops[op_index(d, vec)], *e1 = &d->ops[op_index(d, (uint16_t)(vec + 1))];
+    if ((*e0 ^ w0) & W24) {
+        *e0 = decode(w0);
+    }
+    if ((*e1 ^ w1) & W24) {
+        *e1 = decode(w1);
+    }
+    unsigned h1 = *e1 >> 24;
+    if (*e0 >> 24 != H_MOVEP_PM || (w0 & 0x3F) != 0x2F ||
+        !(h1 == H_NOP || ((h1 == H_EAR_LD || h1 == H_EAR_ST) && !(w1 & 0xFF)))) {
+        v->ok = false;
+        return false;
+    }
+    uint32_t bit = 1u << src;
+    v->page = p;
+    v->w0 = w0;
+    v->w1 = w1;
+    v->ipl = (uint8_t)((d->lvl[2] & bit) ? 2 : (d->lvl[1] & bit) ? 1 : (d->lvl[0] & bit) ? 0 : 3);
+    v->rn0 = (uint8_t)((w0 >> 8) & 7);
+    v->mmm0 = (uint8_t)((w0 >> 11) & 7);
+    v->ms0 = (uint8_t)((w0 >> 6) & 1 ? DSP56K_Y : DSP56K_X);
+    v->to_ssi = (uint8_t)((w0 >> 15) & 1);
+    v->h1 = (uint8_t)h1;
+    v->rn1 = (uint8_t)((w1 >> 8) & 7);
+    v->mmm1 = (uint8_t)((w1 >> 11) & 7);
+    v->sp1 = (uint8_t)((w1 >> 19) & 1);
+    v->code1 = (uint8_t)(((w1 >> 17) & 0x18) | ((w1 >> 16) & 7));
+    v->ok = true;
+    return true;
+}
+
 static void idle_frames(dsp56k_t *d)
 {
     const uint32_t ssi = 1u << SRC_SSI_RX | 1u << SRC_SSI_TX;
+    idle_vec_t iv[2];                                   /* RX's and TX's */
+    iv[0].ok = iv[1].ok = false;
     for (;;) {
         /* (as at interrupts()'s start, the PC at the waiting loop) */
         uint32_t r = requests(d);
@@ -3446,6 +3498,7 @@ static void idle_frames(dsp56k_t *d)
         }
         if (r && d->lvl_ipr != d->ipr) {
             levels(d);                                  /* (as arbitrate(): only with a request) */
+            iv[0].ok = iv[1].ok = false;                /* (their levels) */
         }
         unsigned mask = (d->sr >> 8) & 3;
         uint32_t open = (mask <= 2 ? d->lvl[2] : 0) | (mask <= 1 ? d->lvl[1] : 0) | (mask == 0 ? d->lvl[0] : 0);
@@ -3456,7 +3509,8 @@ static void idle_frames(dsp56k_t *d)
         uint64_t ev = next_event(d);                    /* (until the next frame: nothing below moves it) */
         for (;;) {
             /* the SSI's requests (requests()'s; no overrun or underrun can
-               come before the next frame) at a level the mask lets through */
+               come before the next frame) at a level the mask lets through:
+               RX and TX share the SSI's level, RX first (first_in_order()) */
             uint32_t c = 0;
             if ((d->ssi.crb & SSI_RIE) && (d->ssi.sr & SSISR_RDF)) {
                 c = 1u << SRC_SSI_RX;
@@ -3465,18 +3519,11 @@ static void idle_frames(dsp56k_t *d)
                 c |= 1u << SRC_SSI_TX;
             }
             c &= open;
-            int src = -1;
-            for (int l = 2; c && l >= (int)mask; l--) {
-                uint32_t cl = c & d->lvl[l];
-                if (cl) {
-                    src = (cl & 1u << SRC_SSI_RX) ? SRC_SSI_RX : SRC_SSI_TX;  /* (first_in_order()'s) */
-                    break;
-                }
-            }
             d->attn = false;
-            if (src < 0) {
+            if (!c) {
                 break;
             }
+            int src = (c & 1u << SRC_SSI_RX) ? SRC_SSI_RX : SRC_SSI_TX;
             /* the vector's words: the forms above on mapped pages, else
                interrupts() takes it */
             uint16_t vec = (uint16_t)(src * 2);
@@ -3485,59 +3532,58 @@ static void idle_frames(dsp56k_t *d)
                 interrupts(d);
                 return;
             }
+            idle_vec_t *v = &iv[src == SRC_SSI_TX];
             uint32_t w0 = p[vec], w1 = p[vec + 1];
-            uint32_t *e0 = &d->ops[op_index(d, vec)], *e1 = &d->ops[op_index(d, (uint16_t)(vec + 1))];
-            if ((*e0 ^ w0) & W24) {
-                *e0 = decode(w0);                       /* (as exec_word() would) */
-            }
-            if ((*e1 ^ w1) & W24) {
-                *e1 = decode(w1);
-            }
-            unsigned h1 = *e1 >> 24;
-            if (*e0 >> 24 != H_MOVEP_PM || (w0 & 0x3F) != 0x2F ||
-                !(h1 == H_NOP || ((h1 == H_EAR_LD || h1 == H_EAR_ST) && !(w1 & 0xFF)))) {
+            if ((!v->ok || v->page != p || v->w0 != w0 || v->w1 != w1) && !idle_vec_plan(d, v, p, vec, src)) {
                 interrupts(d);
                 return;
             }
             /* the first word's address and Rn after it (ea_rn()'s), the
                second's; both on mapped pages */
-            unsigned mmm0 = (w0 >> 11) & 7, rn0 = (w0 >> 8) & 7;
-            int ms = (w0 >> 6) & 1 ? DSP56K_Y : DSP56K_X;
+            unsigned rn0 = v->rn0, mmm0 = v->mmm0;
             uint16_t a0 = d->r[rn0], r0 = mmm0 == 4 ? a0 :
                           agu_update(d, (int)rn0, (mmm0 & 2) ? 1 : d->n[rn0], !(mmm0 & 1));
-            if (!((w0 & 0x8000) ? d->rpage[ms][a0 >> 8] : d->wpage[ms][a0 >> 8])) {
+            uint32_t *m0 = v->to_ssi ? d->rpage[v->ms0][a0 >> 8] : d->wpage[v->ms0][a0 >> 8];
+            if (!m0) {
                 interrupts(d);
                 return;
             }
+            unsigned h1 = v->h1;
+            uint16_t a1 = 0;
+            uint32_t *m1 = NULL;
             if (h1 != H_NOP) {
-                unsigned rn1 = (w1 >> 8) & 7;
-                uint16_t a1 = rn1 == rn0 ? r0 : d->r[rn1];
-                int sp1 = (int)((w1 >> 19) & 1);
-                if (!(h1 == H_EAR_LD ? d->rpage[sp1][a1 >> 8] : d->wpage[sp1][a1 >> 8])) {
+                a1 = v->rn1 == rn0 ? r0 : d->r[v->rn1];
+                m1 = h1 == H_EAR_LD ? d->rpage[v->sp1][a1 >> 8] : d->wpage[v->sp1][a1 >> 8];
+                if (!m1) {
                     interrupts(d);
                     return;
                 }
             }
             /* take_interrupt()'s */
             PS_COUNT(s_ps.fast);
-            uint32_t bit = 1u << src;
-            d->vec_ipl = (uint8_t)((d->lvl[2] & bit) ? 2 : (d->lvl[1] & bit) ? 1 : (d->lvl[0] & bit) ? 0 : 3);
-            d->pending &= ~bit;
+            d->vec_ipl = v->ipl;
+            d->pending &= ~(1u << src);
             d->vec_return = d->pc;
             d->vec_addr = vec;
             d->vec_long = false;
             d->wait_state = 0;
             d->attn = true;
             unsigned fws = d->fws[0];
-            /* the first word (H_MOVEP_PM's code) */
+            /* the first word (H_MOVEP_PM's code, the SSI's data register as
+               periph_read() and periph_write() take it) */
             d->in_vector = 1;
             d->pc = (uint16_t)(vec + 1);
             d->cyc = 2u + fws;
             d->r[rn0] = r0;
-            if (w0 & 0x8000) {
-                periph_write(d, 0xFFEF, mem_read(d, ms, a0));
+            if (v->to_ssi) {
+                page_waits(d, v->ms0, a0);
+                d->ssi.tx = m0[a0 & 255] & W24;
+                d->ssi.sr &= (uint8_t)~(SSISR_TDE | SSISR_TUE);
             } else {
-                mem_write_q(d, ms, a0, periph_read(d, 0xFFEF));
+                uint32_t x = d->ssi.rx;
+                d->ssi.sr &= (uint8_t)~(SSISR_RDF | SSISR_ROE);
+                page_waits(d, v->ms0, a0);
+                m0[a0 & 255] = x & W24;
             }
             d->cyc += 2;
             d->insns++;
@@ -3548,13 +3594,22 @@ static void idle_frames(dsp56k_t *d)
                 step(d);                                /* (the second word as step() would: at once) */
                 return;
             }
-            /* the second word */
+            /* the second word (ea_move()'s, no ALU operation: the register
+               read before Rn's update, written after) */
             d->pc = (uint16_t)(vec + 2);
             d->cyc = 2u + fws;
-            if (h1 == H_EAR_LD) {
-                ea_move(d, w1, H_EAR_LD);
-            } else if (h1 == H_EAR_ST) {
-                ea_move(d, w1, H_EAR_ST);
+            if (h1 != H_NOP) {
+                unsigned rn1 = v->rn1, mmm1 = v->mmm1;
+                uint32_t x = h1 == H_EAR_ST ? reg_read_q(d, v->code1) : 0;
+                if (mmm1 != 4) {
+                    d->r[rn1] = agu_update(d, (int)rn1, (mmm1 & 2) ? 1 : d->n[rn1], !(mmm1 & 1));
+                }
+                page_waits(d, v->sp1, a1);
+                if (h1 == H_EAR_LD) {
+                    reg_write_q(d, v->code1, m1[a1 & 255]);
+                } else {
+                    m1[a1 & 255] = x & W24;
+                }
             }
             d->insns++;
             d->clk += d->cyc;
