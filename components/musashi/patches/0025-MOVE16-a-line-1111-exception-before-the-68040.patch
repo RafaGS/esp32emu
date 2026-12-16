@@ -1,0 +1,70 @@
+From 1ef8bf474795da3d843818a01a8269161f6d7582 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@protok.com>
+Date: Wed, 16 Dec 2026 22:03:22 +0100
+Subject: [PATCH] MOVE16 a line 1111 exception before the 68040
+
+The static opcode table (M68K_DYNAMIC_INSTR_TABLES off) holds every CPU's
+handlers, and each later CPU's own checks the CPU type itself; MOVE16
+($F620-$F627) didn't, so a 68000 or 68020 ran it as the 68040's instead
+of taking the line 1111 exception. TOS 1.00 calls its own routines
+through line-F opcodes, $F624 among them (its resource fix-up):
+esp32ste's TOS 1.00 reached its desktop without the menu's titles. A scan
+of every opcode with no 68000 cycles found no other handler without the
+check.
+
+test_line_f_move16() (the 68000's and the 68020's checks) fails on the
+old code; every make run-* passes. The 68000 projects (esp32mac, mac2,
+mac3, esp32ami, esp32ql, esp32ste) built through tools/build_matrix.py;
+the Amiga's host tests pass. (The matrix's presenter snapshot test fails
+to compile its copy of presenter.c, apart from this.)
+
+(esp32emu commit 1ef8bf4)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k_in.c | 27 ++++++++++++++++++---------
+ 1 file changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index b30008c..300d932 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -7511,17 +7511,26 @@ M68KMAKE_OP(moveq, 32, ., .)
+ 
+ M68KMAKE_OP(move16, 32, ., .)
+ {
+-	uint16 w2 = OPER_I_16();
+-	int ax = REG_IR & 7;
+-	int ay = (w2 >> 12) & 7;
++	/* A 68040's: the static table holds every CPU's handlers, and an older
++	 * CPU takes the line 1111 exception here (TOS 1.00's $F624, a call
++	 * through its line-F dispatcher, ran as a MOVE16 on the ST's 68000)
++	 */
++	if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
++	{
++		uint16 w2 = OPER_I_16();
++		int ax = REG_IR & 7;
++		int ay = (w2 >> 12) & 7;
+ 
+-	m68ki_write_32(REG_A[ay],    m68ki_read_32(REG_A[ax]));
+-	m68ki_write_32(REG_A[ay]+4,  m68ki_read_32(REG_A[ax]+4));
+-	m68ki_write_32(REG_A[ay]+8,  m68ki_read_32(REG_A[ax]+8));
+-	m68ki_write_32(REG_A[ay]+12, m68ki_read_32(REG_A[ax]+12));
++		m68ki_write_32(REG_A[ay],    m68ki_read_32(REG_A[ax]));
++		m68ki_write_32(REG_A[ay]+4,  m68ki_read_32(REG_A[ax]+4));
++		m68ki_write_32(REG_A[ay]+8,  m68ki_read_32(REG_A[ax]+8));
++		m68ki_write_32(REG_A[ay]+12, m68ki_read_32(REG_A[ax]+12));
+ 
+-	REG_A[ax] += 16;
+-	REG_A[ay] += 16;
++		REG_A[ax] += 16;
++		REG_A[ay] += 16;
++		return;
++	}
++	m68ki_exception_1111();
+ }
+ 
+ 
+-- 
+2.43.0
+
