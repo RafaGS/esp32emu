@@ -223,6 +223,30 @@ static void test_double_fault(void)
           "double fault: halted, then ran %d cycles to PC %06x", used, reg(M68K_REG_PC));
 }
 
+/* $F620-$F627, a 68040's MOVE16: an older CPU takes the line 1111
+ * exception (the static table holds every CPU's handlers; TOS 1.00 calls
+ * its own routines through line-F opcodes and $F624 ran as a MOVE16)
+ */
+static void test_line_f_move16(void)
+{
+    for (unsigned int op = 0xF620; op <= 0xF627; op++) {
+        const unsigned short code[] = { op, 0x588F, 0x4E71 };
+        load(code, 3);
+        wr32(0x02C, 0x0B00);        /* line 1111 */
+        wr16(0x0B00, 0x4E72);       /* STOP #$2700 */
+        wr16(0x0B02, 0x2700);
+        m68k_set_reg(M68K_REG_A0, 0x2000);
+        m68k_set_reg(M68K_REG_A5, 0x3000);
+        wr32(0x2000, 0x12345678);
+        m68k_execute(1000);
+        unsigned int sp = reg(M68K_REG_SP);
+        CHECK(reg(M68K_REG_PC) == 0xB04, "$%04x: PC %06x, expected the line 1111 handler", op, reg(M68K_REG_PC));
+        CHECK(rd32(sp + 2) == 0x1000, "$%04x: stacked PC %06x, expected the opcode's", op, rd32(sp + 2));
+        CHECK(reg(M68K_REG_A0) == 0x2000 && reg(M68K_REG_A5) == 0x3000 && rd32(0x3000) == 0,
+              "$%04x: ran as a MOVE16", op);
+    }
+}
+
 static void test_address_error(void)
 {
     const unsigned short code[] = { 0x3039, 0x0000, 0x1001, 0x4E71 };  /* MOVE.W $1001.L,D0 */
@@ -527,6 +551,7 @@ int main(void)
     /* (the 68020's own checks: trace with T0) */
     m68k_set_cpu_type(M68K_CPU_TYPE_68020);
     test_trace(1);
+    test_line_f_move16();
     return done();
 #endif
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);
@@ -544,6 +569,7 @@ int main(void)
     test_bus_error_write();
     test_double_fault();
     test_address_error();
+    test_line_f_move16();
     test_interrupts();
     test_interrupt_cycles();
     test_bus_slots();

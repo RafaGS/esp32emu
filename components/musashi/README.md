@@ -73,6 +73,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 22. `0022` a double fault halts at once.
 23. `0023` one `setjmp` a slice for both errors.
 24. `0024` one packed dispatch table on the S3.
+25. `0025` MOVE16 a line 1111 exception before the 68040.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -84,6 +85,18 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 --start-number <n> HEAD~1`.
 
 ### What the patches change, by topic
+
+- MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
+  static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's
+  handlers, each later CPU's own checking the CPU type itself, and MOVE16
+  ($F620-$F627) didn't: a 68000 or 68020 ran it as the 68040's instead of
+  taking the line 1111 exception. TOS 1.00 calls its own routines through
+  line-F opcodes, `$F624` among them (its resource fix-up): esp32ste's
+  TOS 1.00 reached its desktop without the menu's titles. A scan of every
+  opcode whose 68000 cycle count is 0 found no other handler without the
+  check. `test/host_test.c`'s `test_line_f_move16()` (the 68000 and the
+  68020 builds) fails on the old code; every `make run-*` passes; the
+  68000 projects (the Macs, the Amiga, the QL, the ST) built.
 
 - `m68kmake.c`'s immediate-source case (ASG's "immediate modes take 2
   extra cycles"), 2026-11-30: only for the long sizes now. The 68000's
