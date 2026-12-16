@@ -175,6 +175,12 @@ static uint8_t vector_b(const z8530_t *s)
     return (uint8_t)((s->wr2 & 0xF1) | code << 1);
 }
 
+uint8_t z8530_vector(const z8530_t *s, bool *none)
+{
+    *none = (s->wr9 & 0x02) != 0;
+    return (s->wr9 & 0x01) ? vector_b(s) : s->wr2;
+}
+
 static void update_irq(z8530_t *s)
 {
     bool on = (s->wr9 & 0x08) && pending(s);

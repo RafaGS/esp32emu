@@ -10,12 +10,14 @@
  * master interrupt enable; RR2's vector, modified by status in channel B.
  *
  * Not here: the synchronous modes (SDLC, bisync: CRC, hunt, flags), the
- * DPLL, DMA requests (wait/request pins), the interrupt acknowledge cycle
- * (a machine that has none, like Sun's, reads RR2 and RR3: the
- * interrupts-under-service bits never set). Lines a machine leaves alone:
+ * DPLL, DMA requests (wait/request pins), the interrupt acknowledge cycle's
+ * own state (z8530_vector() gives its vector, for the Atari TT; a machine
+ * that has none, like Sun's, reads RR2 and RR3: the interrupts-under-service
+ * bits never set). Lines a machine leaves alone:
  * DCD and CTS asserted, no break.
  *
- * Shared (esp32emu): esp32sun's SPARCstation 1 and esp32sgi's IRIS Indigo;
+ * Shared (esp32emu): esp32sun's SPARCstation 1, esp32sgi's IRIS Indigo and
+ * esp32ste's TT (sdltt);
  * esp32sun's components/sun4c/test/chips_test.c tests it.
  *
  * No machine here: time is the machine's (`time_hz` units a second), the
@@ -83,5 +85,12 @@ uint64_t z8530_next_event(const z8530_t *s);
  * the line's rate, when the FIFO has room); false if the queue is full
  */
 bool z8530_receive(z8530_t *s, int channel, uint8_t byte, uint64_t now);
+/* The interrupt acknowledge's vector, for a machine with that cycle (the
+ * Atari TT's level-5 interrupt): WR2 as written, or with the highest
+ * pending source's code in it (as RR2 reads in channel B) when WR9's VIS
+ * says the vector includes status; *none set when WR9's NV says the chip
+ * puts no vector out
+ */
+uint8_t z8530_vector(const z8530_t *s, bool *none);
 /* The modem lines a machine wires (asserted: true) and a break */
 void z8530_set_lines(z8530_t *s, int channel, bool dcd, bool cts, bool brk, uint64_t now);
