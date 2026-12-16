@@ -1,0 +1,166 @@
+From 5d2ce2961661d8db60ef56948dae9f50664487f3 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 17 Dec 2026 00:56:12 +0100
+Subject: [PATCH] A 68882's FSAVE frames (m68k_set_fpu(2))
+
+FSAVE wrote the 68881's IDLE frame only ($1F18, 28 bytes), which is
+what programs size the chip by; the Atari TT has a 68882. With
+m68k_set_fpu(2) FSAVE writes the 68882's ($1F38, 60 bytes: 14 longs of
+state, the last the BIU flags), (An)+ and -(An) moving by its size;
+FRESTORE (An)+ takes the 68882's BUSY frame ($D4) too. 1 keeps the
+68881's, as before (the Mac II's).
+
+test_fpu_save_restore() has the 68882's case (FSAVE -(An) and (An)+,
+FRESTORE (An)+ past its IDLE and BUSY frames): it fails on the old code.
+The test Makefile rebuilds m68kcpu.c's object when m68kfpu.c changes: it
+is included, and its changes weren't compiled (the runs mixed old and new
+code). Every make run-* passes; sdlste, sdlmac, sdlmac2, sdlmac3, sdlami,
+sdlql and sdltt built; esp32mac2 for the Tab5 built. The CLAUDE.md row
+names both of today's Musashi calls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k.h    |  4 +++-
+ m68kcpu.c |  2 +-
+ m68kcpu.h |  2 +-
+ m68kfpu.c | 45 ++++++++++++++++++++++++++-------------------
+ 4 files changed, 31 insertions(+), 22 deletions(-)
+
+diff --git a/m68k.h b/m68k.h
+index 730808d..f2fffd1 100644
+--- a/m68k.h
++++ b/m68k.h
+@@ -362,7 +362,9 @@ void m68k_cycles_changed(void);
+ int m68k_packed_dispatch(void);
+ 
+ /* A 68881 floating-point coprocessor beside the CPU (the 68030 and up
+- * always have Musashi's FPU): its instructions run instead of trapping
++ * always have Musashi's FPU): its instructions run instead of trapping.
++ * 2: a 68882 (FSAVE's IDLE frame its $38 bytes, not the 68881's $18:
++ * what programs size the chip by)
+  */
+ void m68k_set_fpu(int on);
+ 
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 55d313e..87e4a70 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -1244,7 +1244,7 @@ unsigned int m68k_get_virq(unsigned int level)
+  */
+ void m68k_set_fpu(int on)
+ {
+-	m68ki_cpu.has_fpu = on != 0;
++	m68ki_cpu.has_fpu = on == 2 ? 2 : on != 0;     /* (2: a 68882) */
+ }
+ 
+ int m68k_mmu_walking(void)
+diff --git a/m68kcpu.h b/m68kcpu.h
+index 9a7b039..fe9cd2e 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -1117,7 +1117,7 @@ typedef struct
+ 	int    has_pmmu;     /* Indicates if a PMMU available (yes on 030, 040, no on EC030) */
+ 	int    pmmu_enabled; /* Indicates if the PMMU is enabled */
+ 	int    fpu_just_reset; /* Indicates the FPU was just reset */
+-	int    has_fpu;        /* a 68881 beside a 68000-68020 (m68k_set_fpu) */
++	int    has_fpu;        /* a 68881 beside a 68000-68020, 2 a 68882 (m68k_set_fpu) */
+ 	uint reset_cycles;
+ 
+ 	/* Clocks required for instructions / exceptions */
+diff --git a/m68kfpu.c b/m68kfpu.c
+index 8fd2b28..188c84c 100644
+--- a/m68kfpu.c
++++ b/m68kfpu.c
+@@ -1946,28 +1946,31 @@ void m68040_fpu_op0(void)
+ 	}
+ }
+ 
++/* The IDLE frame's longs after its format word: the 68881's $18 bytes,
++ * the 68882's $38 (m68k_set_fpu(2): the Atari TT's; esp32emu, 2026-12-17)
++ */
++static int fsave_idle_longs(void)
++{
++	return m68ki_cpu.has_fpu == 2 ? 14 : 6;
++}
++
+ static void perform_fsave(uint32 addr, int inc)
+ {
++	int n = fsave_idle_longs(), i;
++	uint32 format = n == 14 ? 0x1f380000 : 0x1f180000;     // 68882 or 68881 IDLE, version 0x1f
+ 	if (inc)
+ 	{
+-		// 68881 IDLE, version 0x1f
+-		m68ki_write_32(addr, 0x1f180000);
+-		m68ki_write_32(addr+4, 0);
+-		m68ki_write_32(addr+8, 0);
+-		m68ki_write_32(addr+12, 0);
+-		m68ki_write_32(addr+16, 0);
+-		m68ki_write_32(addr+20, 0);
+-		m68ki_write_32(addr+24, 0x70000000);
++		m68ki_write_32(addr, format);
++		for (i = 1; i < n; i++)
++			m68ki_write_32(addr + i*4, 0);
++		m68ki_write_32(addr + n*4, 0x70000000);
+ 	}
+ 	else
+ 	{
+ 		m68ki_write_32(addr, 0x70000000);
+-		m68ki_write_32(addr-4, 0);
+-		m68ki_write_32(addr-8, 0);
+-		m68ki_write_32(addr-12, 0);
+-		m68ki_write_32(addr-16, 0);
+-		m68ki_write_32(addr-20, 0);
+-		m68ki_write_32(addr-24, 0x1f180000);
++		for (i = 1; i < n; i++)
++			m68ki_write_32(addr - i*4, 0);
++		m68ki_write_32(addr - n*4, format);
+ 	}
+ }
+ 
+@@ -2041,7 +2044,7 @@ void m68040_fpu_op1(void)
+ 					else
+ 					{
+ 						// we normally generate an IDLE frame
+-						REG_A[reg] += 6*4;
++						REG_A[reg] += fsave_idle_longs()*4;
+ 						perform_fsave(addr, 1);
+ 					}
+ 					break;
+@@ -2056,7 +2059,7 @@ void m68040_fpu_op1(void)
+ 					else
+ 					{
+ 						// we normally generate an IDLE frame
+-						REG_A[reg] -= 6*4;
++						REG_A[reg] -= fsave_idle_longs()*4;
+ 						perform_fsave(addr, 0);
+ 					}
+ 					break;
+@@ -2114,18 +2117,22 @@ void m68040_fpu_op1(void)
+ 					{
+ 						m68ki_cpu.fpu_just_reset = 0;
+ 
+-						// how about an IDLE frame?
++						// how about an IDLE frame? (the 68881's)
+ 						if ((temp & 0x00ff0000) == 0x00180000)
+ 						{
+ 							REG_A[reg] += 6*4;
+-						} // check UNIMP
++						} // the 68882's IDLE
+ 						else if ((temp & 0x00ff0000) == 0x00380000)
+ 						{
+ 							REG_A[reg] += 14*4;
+-						} // check BUSY
++						} // the 68881's BUSY
+ 						else if ((temp & 0x00ff0000) == 0x00b40000)
+ 						{
+ 							REG_A[reg] += 45*4;
++						} // the 68882's BUSY
++						else if ((temp & 0x00ff0000) == 0x00d40000)
++						{
++							REG_A[reg] += 53*4;
+ 						}
+ 					}
+ 					else
+-- 
+2.54.0 (Apple Git-157)
+
