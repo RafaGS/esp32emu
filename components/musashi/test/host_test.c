@@ -227,6 +227,54 @@ static void test_double_fault(void)
  * exception (the static table holds every CPU's handlers; TOS 1.00 calls
  * its own routines through line-F opcodes and $F624 ran as a MOVE16)
  */
+#if defined(M68K_68020) || defined(M68K_68030)
+/* FSAVE and FRESTORE through the other control addressing modes (2026-12-16:
+ * TOS 3.06 resets the TT's 68882 with FRESTORE abs.l; only (An)+, -(An) and
+ * FRESTORE (An) were taken, the rest logged and skipped): a null frame
+ * restored from an absolute address resets the FPU, so FSAVE (d16,A0) then
+ * writes a null frame; an idle frame restored PC-relative, FSAVE (A0) an
+ * idle one
+ */
+static void test_fpu_save_restore(void)
+{
+    m68k_set_fpu(1);
+    const unsigned short null_code[] = {
+        0xF379, 0x0000, 0x2000,     /* frestore $2000.l */
+        0xF328, 0x0010,             /* fsave $10(a0) */
+        0x4E72, 0x2700,             /* stop #$2700 */
+    };
+    load(null_code, 7);
+    wr32(0x02C, 0x0B00);            /* line 1111: stop there */
+    wr16(0x0B00, 0x4E72);
+    wr16(0x0B02, 0x2700);
+    wr32(0x2000, 0);                /* a null frame */
+    wr32(0x3010, 0xDEADBEEF);
+    m68k_set_reg(M68K_REG_A0, 0x3000);
+    m68k_execute(1000);
+    CHECK(reg(M68K_REG_PC) != 0xB04, "FRESTORE abs.l / FSAVE (d16,An) took the line 1111 exception");
+    CHECK(rd32(0x3010) == 0, "FSAVE (d16,An) after a null FRESTORE abs.l: %08x, expected a null frame",
+          rd32(0x3010));
+
+    const unsigned short idle_code[] = {
+        0xF37A, 0x000E,             /* frestore $10(pc): the idle frame below */
+        0xF310,                     /* fsave (a0) */
+        0x4E72, 0x2700,             /* stop #$2700 */
+        0, 0, 0,
+        0x1F18, 0x0000,             /* $1010: a 68881 IDLE frame's first long */
+    };
+    load(idle_code, 10);
+    wr32(0x02C, 0x0B00);
+    wr16(0x0B00, 0x4E72);
+    wr16(0x0B02, 0x2700);
+    wr32(0x3000, 0xDEADBEEF);
+    m68k_set_reg(M68K_REG_A0, 0x3000);
+    m68k_execute(1000);
+    CHECK(reg(M68K_REG_PC) != 0xB04, "FRESTORE (d16,PC) / FSAVE (An) took the line 1111 exception");
+    CHECK(rd32(0x3000) == 0x1F180000, "FSAVE (An) after an idle FRESTORE (d16,PC): %08x, expected an IDLE frame",
+          rd32(0x3000));
+}
+#endif
+
 static void test_line_f_move16(void)
 {
     for (unsigned int op = 0xF620; op <= 0xF627; op++) {
@@ -547,11 +595,16 @@ int main(void)
 {
     m68k_init();
     m68k_set_int_ack_callback(int_ack);
-#ifdef M68K_68020
-    /* (the 68020's own checks: trace with T0) */
+#if defined(M68K_68020) || defined(M68K_68030)
+    /* (the 68020's and 68030's own checks: trace with T0, the FPU's frames) */
+#ifdef M68K_68030
+    m68k_set_cpu_type(M68K_CPU_TYPE_68030);
+#else
     m68k_set_cpu_type(M68K_CPU_TYPE_68020);
+#endif
     test_trace(1);
     test_line_f_move16();
+    test_fpu_save_restore();
     return done();
 #endif
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);

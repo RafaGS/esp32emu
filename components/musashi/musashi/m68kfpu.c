@@ -1990,6 +1990,34 @@ static void do_frestore_null(void)
 	m68ki_cpu.fpu_just_reset = 1;
 }
 
+/* The other control addressing modes of FSAVE and FRESTORE (the 68881/
+ * 68882's: (An), (d16,An), (d8,An,Xn), abs.w, abs.l; FRESTORE PC-relative
+ * too), the frame's address; 0 with *ok false for a mode they don't take.
+ * (esp32emu, 2026-12-16: TOS 3.06 resets the TT's 68882 with FRESTORE
+ * abs.l from its first instructions)
+ */
+static uint32 fpu_control_ea(int mode, int reg, int pc_relative, int *ok)
+{
+	*ok = 1;
+	switch (mode)
+	{
+		case 2: return REG_A[reg];
+		case 5: return EA_AY_DI_32();
+		case 6: return EA_AY_IX_32();
+		case 7:
+			switch (reg)
+			{
+				case 0: return EA_AW_32();
+				case 1: return EA_AL_32();
+				case 2: if (pc_relative) return EA_PCDI_32(); break;
+				case 3: if (pc_relative) return EA_PCIX_32(); break;
+			}
+			break;
+	}
+	*ok = 0;
+	return 0;
+}
+
 void m68040_fpu_op1(void)
 {
 	int ea = REG_IR & 0x3f;
@@ -2034,7 +2062,24 @@ void m68040_fpu_op1(void)
 					break;
 
 				default:
-					fatalerror("M68kFPU: FSAVE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
+				{
+					int ok;
+					addr = fpu_control_ea(mode, reg, 0, &ok);
+					if (!ok)
+					{
+						fatalerror("M68kFPU: FSAVE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
+						break;
+					}
+					if (m68ki_cpu.fpu_just_reset)
+					{
+						m68ki_write_32(addr, 0);
+					}
+					else
+					{
+						perform_fsave(addr, 1);
+					}
+					break;
+				}
 			}
 			break;
 		}
@@ -2090,7 +2135,25 @@ void m68040_fpu_op1(void)
 					break;
 
 				default:
-					fatalerror("M68kFPU: FRESTORE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
+				{
+					int ok;
+					addr = fpu_control_ea(mode, reg, 1, &ok);
+					if (!ok)
+					{
+						fatalerror("M68kFPU: FRESTORE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
+						break;
+					}
+					temp = m68ki_read_32(addr);
+					if (temp & 0xff000000)
+					{
+						m68ki_cpu.fpu_just_reset = 0;
+					}
+					else
+					{
+						do_frestore_null();
+					}
+					break;
+				}
 			}
 			break;
 		}

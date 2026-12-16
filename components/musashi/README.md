@@ -74,6 +74,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 23. `0023` one `setjmp` a slice for both errors.
 24. `0024` one packed dispatch table on the S3.
 25. `0025` MOVE16 a line 1111 exception before the 68040.
+26. `0026` FSAVE and FRESTORE through every control addressing mode.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -86,6 +87,17 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 
 ### What the patches change, by topic
 
+- FSAVE and FRESTORE (`m68kfpu.c`, 2026-12-16): only FSAVE (An)+ and
+  -(An) and FRESTORE (An) and (An)+ were taken, the rest logged as
+  "unhandled" and skipped. TOS 3.06 resets the TT's 68882 with `FRESTORE
+  $E35FE4.l` among its first instructions (sdltt, esp32ste's `ST_TT`
+  build): the FPU wasn't reset and the next exception, with no stack yet,
+  halted the CPU. Now every control mode the 68881/68882 take ((An),
+  (d16,An), (d8,An,Xn), abs.w, abs.l; FRESTORE (d16,PC) and (d8,PC,Xn)
+  too), the frames as before (a null frame after a reset, else the 68881's
+  IDLE frame). `test/host_test.c`'s `test_fpu_save_restore()` (the 68020
+  and the new `run-030` builds) fails on the old code; every `make run-*`
+  passes.
 - MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
   static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's
   handlers, each later CPU's own checking the CPU type itself, and MOVE16

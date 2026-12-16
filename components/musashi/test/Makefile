@@ -15,6 +15,10 @@ run-prefetch:
 run-020:
 	$(MAKE) BUILD=build/020 CFLAGS="$(CFLAGS) -DM68K_68020" run
 
+# the 68030 with its MMU (the Macs' LC II and LC III, the TT)
+run-030:
+	$(MAKE) BUILD=build/030 CFLAGS="$(CFLAGS) -DM68K_68030" run
+
 # the Atari ST's: whole 4-cycle bus slots, the divisions' real time, the
 # bus error frame's whole address
 run-st:
@@ -42,4 +46,4 @@ $(BUILD)/%.o: $(COMPONENT)/%.c $(COMPONENT)/m68kconf.h $(wildcard $(COMPONENT)/m
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: run run-prefetch run-020 run-st run-hostloop run-packed clean
+.PHONY: run run-prefetch run-020 run-030 run-st run-hostloop run-packed clean
