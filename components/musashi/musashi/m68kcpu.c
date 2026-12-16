@@ -1247,6 +1247,11 @@ void m68k_set_fpu(int on)
 	m68ki_cpu.has_fpu = on != 0;
 }
 
+int m68k_mmu_walking(void)
+{
+	return pmmu_walking;
+}
+
 void m68k_use_table_copies(void *buf)
 {
 	void (**jump)(void) = buf;
@@ -1339,6 +1344,7 @@ void m68k_init(void)
 void m68k_pulse_bus_error(void)
 {
 #if M68K_BUS_ERR_ENABLE
+	pmmu_walking = 0;       /* (a walk the error ended) */
 	m68ki_exception_bus_error();
 #endif
 }
@@ -1365,6 +1371,7 @@ void m68k_bus_error(unsigned int address, int write)
 #endif
 	m68ki_aerr_write_mode = write ? MODE_WRITE : MODE_READ;
 	m68ki_aerr_fc = FLAG_S | FUNCTION_CODE_USER_DATA;
+	pmmu_walking = 0;       /* (a walk the error ended) */
 	m68ki_exception_bus_error();
 #endif
 }

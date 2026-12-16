@@ -173,6 +173,13 @@ static inline uint pmmu_mark(uint at, uint d, int write, int update)
 	return d;
 }
 
+/* Set while the MMU walks its tables: the 68030 reads and updates the
+ * descriptors as supervisor data whatever the access being translated, so
+ * a machine that refuses user accesses somewhere (the Atari TT's first 2 KB,
+ * where TOS 3.06 keeps its tables) asks m68k_mmu_walking()
+ */
+static int pmmu_walking;
+
 /* The table walk. Returns the physical address; *status gets MMUSR bits
  * and the levels walked (I set: no translation), *desc_at the last
  * descriptor's address.
@@ -332,7 +339,9 @@ static uint pmmu_atc_load(uint addr, uint fc, int write)
 	uint tag = 0x80000000 | page | ((tc & 0x02000000) && (fc & 4) ? 0x40000000 : 0);
 	m68ki_atc_entry *e = &m68ki_atc[page & (MMU_ATC_SIZE - 1)];
 	uint status, desc_at;
+	pmmu_walking = 1;
 	uint phys = pmmu_walk(addr, fc, write, 1, &status, &desc_at);
+	pmmu_walking = 0;
 	if (status & MMUSR_I)
 	{
 		char what[48];
@@ -495,7 +504,9 @@ void m68881_mmu_ops(void)
 				status = MMUSR_T;
 			else if (m68ki_cpu.mmu_tc & 0x80000000)
 			{
+				pmmu_walking = 1;
 				pmmu_walk(addr, fc, write, 0, &status, &desc_at);
+				pmmu_walking = 0;
 				if (((modes >> 10) & 7) == 0)
 					status &= ~7;   /* level 0: the cache only */
 			}

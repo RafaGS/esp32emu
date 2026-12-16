@@ -366,6 +366,11 @@ int m68k_packed_dispatch(void);
  */
 void m68k_set_fpu(int on);
 
+/* True while the 68030's MMU reads or updates its descriptors: supervisor
+ * data accesses, whatever the access they translate
+ */
+int m68k_mmu_walking(void);
+
 
 /* Trigger a bus error exception */
 void m68k_pulse_bus_error(void);

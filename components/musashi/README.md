@@ -75,6 +75,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 24. `0024` one packed dispatch table on the S3.
 25. `0025` MOVE16 a line 1111 exception before the 68040.
 26. `0026` FSAVE and FRESTORE through every control addressing mode.
+27. `0027` `m68k_mmu_walking()`: the MMU's table walk as supervisor data.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -87,6 +88,18 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 
 ### What the patches change, by topic
 
+- The MMU's table walk as supervisor data (`m68kmmu.h`, `m68k.h`,
+  2026-12-17): a 68030 reads and updates its descriptors as supervisor
+  data whatever the access being translated, and the machines saw only
+  the CPU's mode. The Atari TT refuses user accesses to its first 2 KB,
+  where TOS 3.06 keeps its tables ($700): with more than 4 MB of ST-RAM a
+  user program's first access to a page not yet in the cache walked the
+  tables in user mode, the machine raised a bus error on the descriptor
+  read, and TOS halted (a double bus fault at GEM's start; sdltt,
+  esp32ste's `ST_TT` build). `m68k_mmu_walking()` is true while the MMU
+  walks (the ATC's loads and PTEST), cleared by a bus error that ends a
+  walk; esp32ste's `st_supervisor()` asks it. Nothing changes for a
+  machine that doesn't.
 - FSAVE and FRESTORE (`m68kfpu.c`, 2026-12-16): only FSAVE (An)+ and
   -(An) and FRESTORE (An) and (An)+ were taken, the rest logged as
   "unhandled" and skipped. TOS 3.06 resets the TT's 68882 with `FRESTORE
