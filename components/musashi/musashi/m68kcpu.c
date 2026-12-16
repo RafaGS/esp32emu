@@ -1244,7 +1244,7 @@ unsigned int m68k_get_virq(unsigned int level)
  */
 void m68k_set_fpu(int on)
 {
-	m68ki_cpu.has_fpu = on != 0;
+	m68ki_cpu.has_fpu = on == 2 ? 2 : on != 0;     /* (2: a 68882) */
 }
 
 int m68k_mmu_walking(void)

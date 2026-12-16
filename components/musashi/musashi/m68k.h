@@ -362,7 +362,9 @@ void m68k_cycles_changed(void);
 int m68k_packed_dispatch(void);
 
 /* A 68881 floating-point coprocessor beside the CPU (the 68030 and up
- * always have Musashi's FPU): its instructions run instead of trapping
+ * always have Musashi's FPU): its instructions run instead of trapping.
+ * 2: a 68882 (FSAVE's IDLE frame its $38 bytes, not the 68881's $18:
+ * what programs size the chip by)
  */
 void m68k_set_fpu(int on);
 

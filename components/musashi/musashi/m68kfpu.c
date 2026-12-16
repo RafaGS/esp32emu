@@ -1946,28 +1946,31 @@ void m68040_fpu_op0(void)
 	}
 }
 
+/* The IDLE frame's longs after its format word: the 68881's $18 bytes,
+ * the 68882's $38 (m68k_set_fpu(2): the Atari TT's; esp32emu, 2026-12-17)
+ */
+static int fsave_idle_longs(void)
+{
+	return m68ki_cpu.has_fpu == 2 ? 14 : 6;
+}
+
 static void perform_fsave(uint32 addr, int inc)
 {
+	int n = fsave_idle_longs(), i;
+	uint32 format = n == 14 ? 0x1f380000 : 0x1f180000;     // 68882 or 68881 IDLE, version 0x1f
 	if (inc)
 	{
-		// 68881 IDLE, version 0x1f
-		m68ki_write_32(addr, 0x1f180000);
-		m68ki_write_32(addr+4, 0);
-		m68ki_write_32(addr+8, 0);
-		m68ki_write_32(addr+12, 0);
-		m68ki_write_32(addr+16, 0);
-		m68ki_write_32(addr+20, 0);
-		m68ki_write_32(addr+24, 0x70000000);
+		m68ki_write_32(addr, format);
+		for (i = 1; i < n; i++)
+			m68ki_write_32(addr + i*4, 0);
+		m68ki_write_32(addr + n*4, 0x70000000);
 	}
 	else
 	{
 		m68ki_write_32(addr, 0x70000000);
-		m68ki_write_32(addr-4, 0);
-		m68ki_write_32(addr-8, 0);
-		m68ki_write_32(addr-12, 0);
-		m68ki_write_32(addr-16, 0);
-		m68ki_write_32(addr-20, 0);
-		m68ki_write_32(addr-24, 0x1f180000);
+		for (i = 1; i < n; i++)
+			m68ki_write_32(addr - i*4, 0);
+		m68ki_write_32(addr - n*4, format);
 	}
 }
 
@@ -2041,7 +2044,7 @@ void m68040_fpu_op1(void)
 					else
 					{
 						// we normally generate an IDLE frame
-						REG_A[reg] += 6*4;
+						REG_A[reg] += fsave_idle_longs()*4;
 						perform_fsave(addr, 1);
 					}
 					break;
@@ -2056,7 +2059,7 @@ void m68040_fpu_op1(void)
 					else
 					{
 						// we normally generate an IDLE frame
-						REG_A[reg] -= 6*4;
+						REG_A[reg] -= fsave_idle_longs()*4;
 						perform_fsave(addr, 0);
 					}
 					break;
@@ -2114,18 +2117,22 @@ void m68040_fpu_op1(void)
 					{
 						m68ki_cpu.fpu_just_reset = 0;
 
-						// how about an IDLE frame?
+						// how about an IDLE frame? (the 68881's)
 						if ((temp & 0x00ff0000) == 0x00180000)
 						{
 							REG_A[reg] += 6*4;
-						} // check UNIMP
+						} // the 68882's IDLE
 						else if ((temp & 0x00ff0000) == 0x00380000)
 						{
 							REG_A[reg] += 14*4;
-						} // check BUSY
+						} // the 68881's BUSY
 						else if ((temp & 0x00ff0000) == 0x00b40000)
 						{
 							REG_A[reg] += 45*4;
+						} // the 68882's BUSY
+						else if ((temp & 0x00ff0000) == 0x00d40000)
+						{
+							REG_A[reg] += 53*4;
 						}
 					}
 					else

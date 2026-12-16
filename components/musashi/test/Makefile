@@ -39,7 +39,8 @@ run-hostloop:
 $(BUILD)/host_test: host_test.c $(OBJS)
 	$(CC) $(CFLAGS) $^ -lm -o $@
 
-$(BUILD)/%.o: $(COMPONENT)/%.c $(COMPONENT)/m68kconf.h $(wildcard $(COMPONENT)/musashi/*.h)
+# (m68kcpu.c includes m68kfpu.c)
+$(BUILD)/%.o: $(COMPONENT)/%.c $(COMPONENT)/m68kconf.h $(wildcard $(COMPONENT)/musashi/*.h) $(COMPONENT)/musashi/m68kfpu.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -w -c $< -o $@
 

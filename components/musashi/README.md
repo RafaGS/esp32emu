@@ -76,6 +76,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 25. `0025` MOVE16 a line 1111 exception before the 68040.
 26. `0026` FSAVE and FRESTORE through every control addressing mode.
 27. `0027` `m68k_mmu_walking()`: the MMU's table walk as supervisor data.
+28. `0028` a 68882's FSAVE frames (`m68k_set_fpu(2)`).
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -88,6 +89,15 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 
 ### What the patches change, by topic
 
+- A 68882 (`m68kfpu.c`, `m68k_set_fpu(2)`, 2026-12-17): FSAVE wrote the
+  68881's IDLE frame only ($1F18, 28 bytes), which is what programs size
+  the chip by; the Atari TT has a 68882. With 2 FSAVE writes the 68882's
+  ($1F38, 60 bytes: 14 longs of state, the last the BIU flags), (An)+ and
+  -(An) moving by its size; FRESTORE (An)+ takes the 68882's BUSY frame
+  ($D4) too. Any other value keeps the 68881's. `test_fpu_save_restore()`
+  has the 68882's case (fails on the old code); the test Makefile rebuilds
+  `m68kcpu.c`'s object when `m68kfpu.c` changes (it's included: its
+  changes weren't compiled, and the runs mixed old and new code).
 - The MMU's table walk as supervisor data (`m68kmmu.h`, `m68k.h`,
   2026-12-17): a 68030 reads and updates its descriptors as supervisor
   data whatever the access being translated, and the machines saw only

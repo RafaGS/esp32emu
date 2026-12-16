@@ -272,6 +272,40 @@ static void test_fpu_save_restore(void)
     CHECK(reg(M68K_REG_PC) != 0xB04, "FRESTORE (d16,PC) / FSAVE (An) took the line 1111 exception");
     CHECK(rd32(0x3000) == 0x1F180000, "FSAVE (An) after an idle FRESTORE (d16,PC): %08x, expected an IDLE frame",
           rd32(0x3000));
+
+    /* A 68882 (the TT's): FSAVE -(An) and (An)+ its 60-byte IDLE frame,
+     * FRESTORE (An)+ past it and past its BUSY frame
+     */
+    m68k_set_fpu(2);
+    const unsigned short f882_code[] = {
+        0xF320,                     /* fsave -(a0) */
+        0xF359,                     /* frestore (a1)+: the IDLE frame just saved */
+        0xF35A,                     /* frestore (a2)+: a BUSY frame */
+        0xF31B,                     /* fsave (a3)+ */
+        0x4E72, 0x2700,             /* stop #$2700 */
+    };
+    load(f882_code, 6);
+    wr32(0x02C, 0x0B00);
+    wr16(0x0B00, 0x4E72);
+    wr16(0x0B02, 0x2700);
+    wr32(0x4000, 0x1FD40000);       /* a 68882 BUSY frame's first long */
+    m68k_set_reg(M68K_REG_A0, 0x3100);
+    m68k_set_reg(M68K_REG_A1, 0x3100 - 60);
+    m68k_set_reg(M68K_REG_A2, 0x4000);
+    m68k_set_reg(M68K_REG_A3, 0x5000);
+    m68k_execute(1000);
+    CHECK(reg(M68K_REG_PC) != 0xB04, "68882: FSAVE/FRESTORE took the line 1111 exception");
+    CHECK(reg(M68K_REG_A0) == 0x3100 - 60, "68882: FSAVE -(An) moved An to %06x, expected %06x",
+          reg(M68K_REG_A0), 0x3100 - 60);
+    CHECK(rd32(0x3100 - 60) == 0x1F380000, "68882: FSAVE -(An)'s frame %08x, expected a 68882 IDLE frame",
+          rd32(0x3100 - 60));
+    CHECK(rd32(0x3100 - 4) == 0x70000000, "68882: the IDLE frame's last long %08x", rd32(0x3100 - 4));
+    CHECK(reg(M68K_REG_A1) == 0x3100, "68882: FRESTORE (An)+ past the IDLE frame to %06x", reg(M68K_REG_A1));
+    CHECK(reg(M68K_REG_A2) == 0x4000 + 216, "68882: FRESTORE (An)+ past the BUSY frame to %06x",
+          reg(M68K_REG_A2));
+    CHECK(reg(M68K_REG_A3) == 0x5000 + 60 && rd32(0x5000) == 0x1F380000 && rd32(0x5000 + 56) == 0x70000000,
+          "68882: FSAVE (An)+ to %06x, frame %08x", reg(M68K_REG_A3), rd32(0x5000));
+    m68k_set_fpu(1);
 }
 #endif
 
