@@ -1,0 +1,118 @@
+From db75c93f74639682fb55695a7a67598dd3323cad Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Wed, 16 Dec 2026 23:41:09 +0100
+Subject: [PATCH] FSAVE and FRESTORE through every control addressing mode
+
+Only FSAVE (An)+ and -(An) and FRESTORE (An) and (An)+ were taken; the
+other modes were logged as "unhandled" and skipped. TOS 3.06 resets the
+TT's 68882 with FRESTORE $E35FE4.l among its first instructions (sdltt,
+esp32ste's ST_TT build): the FPU wasn't reset, and the exception that
+followed, with no stack yet, halted the CPU. Now every control mode the
+68881/68882 take ((An), (d16,An), (d8,An,Xn), abs.w, abs.l; FRESTORE
+(d16,PC) and (d8,PC,Xn) too), the frames as before (a null frame after
+a reset, else the 68881's IDLE frame).
+
+test_fpu_save_restore() (the 68020 build and a new run-030 one) fails on
+the old code; every make run-* passes. sdlste, sdlmac, sdlmac2, sdlmac3,
+sdlami, sdlql and sdltt built.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68kfpu.c | 67 +++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/m68kfpu.c b/m68kfpu.c
+index f40afb0..8fd2b28 100644
+--- a/m68kfpu.c
++++ b/m68kfpu.c
+@@ -1990,6 +1990,34 @@ static void do_frestore_null(void)
+ 	m68ki_cpu.fpu_just_reset = 1;
+ }
+ 
++/* The other control addressing modes of FSAVE and FRESTORE (the 68881/
++ * 68882's: (An), (d16,An), (d8,An,Xn), abs.w, abs.l; FRESTORE PC-relative
++ * too), the frame's address; 0 with *ok false for a mode they don't take.
++ * (esp32emu, 2026-12-16: TOS 3.06 resets the TT's 68882 with FRESTORE
++ * abs.l from its first instructions)
++ */
++static uint32 fpu_control_ea(int mode, int reg, int pc_relative, int *ok)
++{
++	*ok = 1;
++	switch (mode)
++	{
++		case 2: return REG_A[reg];
++		case 5: return EA_AY_DI_32();
++		case 6: return EA_AY_IX_32();
++		case 7:
++			switch (reg)
++			{
++				case 0: return EA_AW_32();
++				case 1: return EA_AL_32();
++				case 2: if (pc_relative) return EA_PCDI_32(); break;
++				case 3: if (pc_relative) return EA_PCIX_32(); break;
++			}
++			break;
++	}
++	*ok = 0;
++	return 0;
++}
++
+ void m68040_fpu_op1(void)
+ {
+ 	int ea = REG_IR & 0x3f;
+@@ -2034,7 +2062,24 @@ void m68040_fpu_op1(void)
+ 					break;
+ 
+ 				default:
+-					fatalerror("M68kFPU: FSAVE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
++				{
++					int ok;
++					addr = fpu_control_ea(mode, reg, 0, &ok);
++					if (!ok)
++					{
++						fatalerror("M68kFPU: FSAVE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
++						break;
++					}
++					if (m68ki_cpu.fpu_just_reset)
++					{
++						m68ki_write_32(addr, 0);
++					}
++					else
++					{
++						perform_fsave(addr, 1);
++					}
++					break;
++				}
+ 			}
+ 			break;
+ 		}
+@@ -2090,7 +2135,25 @@ void m68040_fpu_op1(void)
+ 					break;
+ 
+ 				default:
+-					fatalerror("M68kFPU: FRESTORE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
++				{
++					int ok;
++					addr = fpu_control_ea(mode, reg, 1, &ok);
++					if (!ok)
++					{
++						fatalerror("M68kFPU: FRESTORE unhandled mode %d reg %d at %x\n", mode, reg, REG_PC);
++						break;
++					}
++					temp = m68ki_read_32(addr);
++					if (temp & 0xff000000)
++					{
++						m68ki_cpu.fpu_just_reset = 0;
++					}
++					else
++					{
++						do_frestore_null();
++					}
++					break;
++				}
+ 			}
+ 			break;
+ 		}
+-- 
+2.54.0 (Apple Git-157)
+
