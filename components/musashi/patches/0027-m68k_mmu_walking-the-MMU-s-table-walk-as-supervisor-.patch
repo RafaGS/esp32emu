@@ -1,0 +1,115 @@
+From adb9feee077cdd3c0d93674a7782b6c6edb934c2 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 17 Dec 2026 00:46:11 +0100
+Subject: [PATCH] m68k_mmu_walking(), the MMU's table walk as supervisor data
+
+A 68030 reads and updates its descriptors as supervisor data whatever
+the access being translated; the machines saw only the CPU's mode. The
+Atari TT refuses user accesses to its first 2 KB, where TOS 3.06 keeps
+its MMU tables ($700): with more than 4 MB of ST-RAM a user program's
+first access to a page not yet in the cache walked the tables in user
+mode, the TT raised a bus error on the descriptor read and TOS halted at
+GEM's start (sdltt, esp32ste's ST_TT build). m68k_mmu_walking() is true
+while the MMU walks (the ATC's loads and PTEST), cleared by a bus error
+that ends a walk. Nothing changes for a machine that doesn't ask.
+
+Musashi's host tests pass; sdlste, sdlmac, sdlmac2, sdlmac3, sdlami,
+sdlql and sdltt built; esp32mac3 for the Tab5 and esp32ste for the
+MaTouch built. sdltt boots TOS 3.06 with 8 and 10 MB of ST-RAM now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k.h    |  5 +++++
+ m68kcpu.c |  7 +++++++
+ m68kmmu.h | 11 +++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/m68k.h b/m68k.h
+index 5a9160e..730808d 100644
+--- a/m68k.h
++++ b/m68k.h
+@@ -366,6 +366,11 @@ int m68k_packed_dispatch(void);
+  */
+ void m68k_set_fpu(int on);
+ 
++/* True while the 68030's MMU reads or updates its descriptors: supervisor
++ * data accesses, whatever the access they translate
++ */
++int m68k_mmu_walking(void);
++
+ 
+ /* Trigger a bus error exception */
+ void m68k_pulse_bus_error(void);
+diff --git a/m68kcpu.c b/m68kcpu.c
+index 22cff20..55d313e 100644
+--- a/m68kcpu.c
++++ b/m68kcpu.c
+@@ -1247,6 +1247,11 @@ void m68k_set_fpu(int on)
+ 	m68ki_cpu.has_fpu = on != 0;
+ }
+ 
++int m68k_mmu_walking(void)
++{
++	return pmmu_walking;
++}
++
+ void m68k_use_table_copies(void *buf)
+ {
+ 	void (**jump)(void) = buf;
+@@ -1339,6 +1344,7 @@ void m68k_init(void)
+ void m68k_pulse_bus_error(void)
+ {
+ #if M68K_BUS_ERR_ENABLE
++	pmmu_walking = 0;       /* (a walk the error ended) */
+ 	m68ki_exception_bus_error();
+ #endif
+ }
+@@ -1365,6 +1371,7 @@ void m68k_bus_error(unsigned int address, int write)
+ #endif
+ 	m68ki_aerr_write_mode = write ? MODE_WRITE : MODE_READ;
+ 	m68ki_aerr_fc = FLAG_S | FUNCTION_CODE_USER_DATA;
++	pmmu_walking = 0;       /* (a walk the error ended) */
+ 	m68ki_exception_bus_error();
+ #endif
+ }
+diff --git a/m68kmmu.h b/m68kmmu.h
+index 4bfb189..9d8824e 100644
+--- a/m68kmmu.h
++++ b/m68kmmu.h
+@@ -173,6 +173,13 @@ static inline uint pmmu_mark(uint at, uint d, int write, int update)
+ 	return d;
+ }
+ 
++/* Set while the MMU walks its tables: the 68030 reads and updates the
++ * descriptors as supervisor data whatever the access being translated, so
++ * a machine that refuses user accesses somewhere (the Atari TT's first 2 KB,
++ * where TOS 3.06 keeps its tables) asks m68k_mmu_walking()
++ */
++static int pmmu_walking;
++
+ /* The table walk. Returns the physical address; *status gets MMUSR bits
+  * and the levels walked (I set: no translation), *desc_at the last
+  * descriptor's address.
+@@ -332,7 +339,9 @@ static uint pmmu_atc_load(uint addr, uint fc, int write)
+ 	uint tag = 0x80000000 | page | ((tc & 0x02000000) && (fc & 4) ? 0x40000000 : 0);
+ 	m68ki_atc_entry *e = &m68ki_atc[page & (MMU_ATC_SIZE - 1)];
+ 	uint status, desc_at;
++	pmmu_walking = 1;
+ 	uint phys = pmmu_walk(addr, fc, write, 1, &status, &desc_at);
++	pmmu_walking = 0;
+ 	if (status & MMUSR_I)
+ 	{
+ 		char what[48];
+@@ -495,7 +504,9 @@ void m68881_mmu_ops(void)
+ 				status = MMUSR_T;
+ 			else if (m68ki_cpu.mmu_tc & 0x80000000)
+ 			{
++				pmmu_walking = 1;
+ 				pmmu_walk(addr, fc, write, 0, &status, &desc_at);
++				pmmu_walking = 0;
+ 				if (((modes >> 10) & 7) == 0)
+ 					status &= ~7;   /* level 0: the cache only */
+ 			}
+-- 
+2.54.0 (Apple Git-157)
+
