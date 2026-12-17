@@ -1,0 +1,37 @@
+From fe12d977163f83d3869e424665bd0b77ab882796 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 17 Dec 2026 13:48:03 +0100
+Subject: [PATCH] A 68030's CACR keeps its own bits (0-4, 8-13)
+
+MOVEC to CACR kept bits 14 and 15 on a 68030. The LC III's ROM sets bit 15 (the 68040's instruction cache enable) to tell a 68040 and ran the 68040's CINVA when it stuck. Now $3F1F, the clear bits kept as written for the machines' cache models.
+---
+ m68k_in.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index ca5db0f..d4bebed 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -6968,14 +6968,17 @@ M68KMAKE_OP(movec, 32, rc, .)
+ 				/* Only EC020 and later have CACR */
+ 				if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+ 				{
+-					/* 68030 can write all bits except 5-7, 040 can write all */
++					/* the 68030 has bits 0-4 and 8-13 (the clear bits kept as
++					   written: a machine's cache model acts on them), the 040 all; a
++					   68030's bit 15 stuck before, and Mac ROMs take that for a 68040's
++					   cache enable (then its CINVA, line 1111 on a 68030) */
+ 					if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+ 					{
+ 						REG_CACR = REG_DA[(word2 >> 12) & 15];
+ 					}
+ 					else if (CPU_TYPE_IS_030_PLUS(CPU_TYPE))
+ 					{
+-						REG_CACR = REG_DA[(word2 >> 12) & 15] & 0xff1f;
++						REG_CACR = REG_DA[(word2 >> 12) & 15] & 0x3f1f;
+ 					}
+ 					else
+ 					{
+-- 
+2.54.0 (Apple Git-157)
+
