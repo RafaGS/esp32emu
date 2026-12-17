@@ -599,6 +599,50 @@ static void test_roms(void)
     CHECK("boot ROM: its first word", dsp56k_bootrom[0], 0x62F400);
 }
 
+/* A two-word JSR that is a DO loop's last instruction (at LA-1, its second
+ * word at LA: allowed [FM DO, Restrictions]; Gloop and Eko System on the
+ * Falcon): the loop's end comes first, so each return goes to the loop's
+ * start and the last one past the loop, the stack empty after; a JSR
+ * elsewhere in a loop as before */
+static void test_jsr_at_la(void)
+{
+    for (int at_la = 1; at_la >= 0; at_la--) {
+        fresh(0);
+        s_d.pc = 0x100;
+        uint32_t prog[] = {
+            0x060380, at_la ? 0x000104 : 0x000104,      /* DO #3,LA */
+            0, 0, 0,                                    /* the body, below */
+            0x000087,                                   /* $0105: STOP */
+        };
+        if (at_la) {
+            prog[2] = 0x200040;                         /* $0102: ADD X0,A */
+            prog[3] = 0x0BF080;                         /* $0103: JSR >$0200 (its second word at LA) */
+            prog[4] = 0x000200;
+        } else {
+            prog[2] = 0x0BF080;                         /* $0102: JSR >$0200 */
+            prog[3] = 0x000200;
+            prog[4] = 0x200040;                         /* $0104: ADD X0,A (at LA) */
+        }
+        for (unsigned i = 0; i < sizeof(prog) / sizeof(prog[0]); i++) {
+            dsp56k_poke(&s_d, DSP56K_P, (uint16_t)(0x100 + i), prog[i]);
+        }
+        dsp56k_poke(&s_d, DSP56K_P, 0x200, 0x200048);   /* ADD X0,B */
+        dsp56k_poke(&s_d, DSP56K_P, 0x201, 0x00000C);   /* RTS */
+        s_d.x0 = 1;
+        for (int i = 0; i < 100 && !s_d.wait_state; i++) {
+            dsp56k_step(&s_d);
+        }
+        const char *w = at_la ? "JSR at LA" : "JSR inside a loop";
+        char name[96];
+        snprintf(name, sizeof(name), "%s: three passes", w);
+        CHECK(name, dsp56k_acc(&s_d, 0), 3LL << 24);
+        snprintf(name, sizeof(name), "%s: three calls", w);
+        CHECK(name, dsp56k_acc(&s_d, 1), 3LL << 24);
+        snprintf(name, sizeof(name), "%s: the stack empty, LF clear, at the STOP", w);
+        CHECK(name, (s_d.sp & 15) == 0 && !(s_d.sr & DSP56K_LF) && s_d.wait_state == 2, 1);
+    }
+}
+
 int main(void)
 {
     test_roms();
@@ -609,6 +653,7 @@ int main(void)
     test_spin();
     test_idle();
     test_frames();
+    test_jsr_at_la();
     printf("cases: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

@@ -116,6 +116,7 @@ static void jit_write_p(dsp56k_t *d, uint16_t a, uint32_t v, bool core);
 static void jit_core_wrote(dsp56k_t *d, const uint32_t *host);
 #endif
 static void push(dsp56k_t *d, uint16_t hi, uint16_t lo);
+static void loop_end(dsp56k_t *d);
 static void host_update(dsp56k_t *d);
 
 /* ======================================================================
@@ -2107,11 +2108,25 @@ static void jump(dsp56k_t *d, uint16_t target)
     }
 }
 
+/* A JSR (JScc, JSCLR, JSSET; d->pc already past it) whose last word is at
+ * LA, a DO loop's last instruction: a two-word one at LA-1 is allowed (the
+ * manual forbids only those that begin at LA, and two-word JMP, Jcc, JCLR
+ * and JSET at LA-1 [FM DO, Restrictions]). The loop's end comes at LA's
+ * fetch, before the JSR runs, so the return address stacked is the loop's
+ * start (LC one less) or, on its last pass, the instruction after the
+ * loop (the loop pulled first). Gloop's last part on the Falcon has one
+ * (its 3D object) and Eko System too: without this the routine came back
+ * past the loop, its two entries still stacked, and the DSP sent only
+ * empty lists or waited for words never sent (2026-12-17, against
+ * Hatari's core) */
 static void jsr(dsp56k_t *d, uint16_t target)
 {
     if (d->in_vector) {
         long_interrupt(d);
     } else {
+        if ((d->sr & DSP56K_LF) && (uint16_t)(d->pc - 1) == d->la) {
+            loop_end(d);
+        }
         push(d, d->pc, d->sr);
     }
     jump(d, target);
