@@ -422,6 +422,94 @@ static void test_fpu_save_restore(void)
           "68882: FSAVE (An)+ to %06x, frame %08x", reg(M68K_REG_A3), rd32(0x5000));
     m68k_set_fpu(1);
 }
+
+/* FMOVEM (2026-12-17): the control registers and FP0-FP7 to and from
+ * memory, the address worked out once and the registers in memory in their
+ * own order whatever the mode (FPCR, FPSR, FPIAR; FP0 lowest). The control
+ * registers with (d16,An) read a displacement word each before, ran on
+ * from the wrong place and stored FPSR elsewhere (FreeMiNT 1.19's context
+ * save on the Atari TT); -(An) and (An)+ swapped FPCR and FPIAR; FMOVEM.X
+ * put every register at (An)'s one address, and FP7 lowest
+ */
+static void test_fmovem(void)
+{
+    m68k_set_fpu(2);
+    unsigned short code[200];
+    int n = 0;
+    code[n++] = 0xF23C; code[n++] = 0x9C00;         /* fmovem.l #..,#..,#..,fpcr/fpsr/fpiar */
+    code[n++] = 0x0000; code[n++] = 0x0010;         /*   FPCR: round to zero */
+    code[n++] = 0x0F00; code[n++] = 0x0000;         /*   FPSR */
+    code[n++] = 0x1234; code[n++] = 0x5678;         /*   FPIAR */
+    code[n++] = 0xF228; code[n++] = 0xBC00; code[n++] = 0x0100;    /* fmovem.l fpcr/fpsr/fpiar,$100(a0) */
+    code[n++] = 0x7E01;                             /* moveq #1,d7: run after it */
+    code[n++] = 0xF221; code[n++] = 0xBC00;         /* fmovem.l fpcr/fpsr/fpiar,-(a1) */
+    code[n++] = 0xF23C; code[n++] = 0x9C00;         /* fmovem.l #0,#0,#0,fpcr/fpsr/fpiar */
+    for (int i = 0; i < 6; i++)
+        code[n++] = 0;
+    code[n++] = 0xF219; code[n++] = 0x9C00;         /* fmovem.l (a1)+,fpcr/fpsr/fpiar */
+    code[n++] = 0xF212; code[n++] = 0xBC00;         /* fmovem.l fpcr/fpsr/fpiar,(a2) */
+    for (int r = 0; r < 8; r++) {                   /* fmove.l #r+1,fpr */
+        code[n++] = 0xF23C; code[n++] = (unsigned short)(0x4000 | r << 7);
+        code[n++] = 0; code[n++] = (unsigned short)(r + 1);
+    }
+    code[n++] = 0xF213; code[n++] = 0xF0FF;         /* fmovem.x fp0-fp7,(a3) */
+    code[n++] = 0xF224; code[n++] = 0xE005;         /* fmovem.x fp0/fp2,-(a4) */
+    code[n++] = 0xF215; code[n++] = 0xF850;         /* fmovem.x d5,(a5): the list FP1 */
+    for (int r = 0; r < 8; r++) {                   /* fmove.l #0,fpr */
+        code[n++] = 0xF23C; code[n++] = (unsigned short)(0x4000 | r << 7);
+        code[n++] = 0; code[n++] = 0;
+    }
+    code[n++] = 0xF21B; code[n++] = 0xD0FF;         /* fmovem.x (a3)+,fp0-fp7 */
+    code[n++] = 0xF200; code[n++] = 0x6380;         /* fmove.l fp7,d0 */
+    code[n++] = 0xF201; code[n++] = 0x6080;         /* fmove.l fp1,d1 */
+    code[n++] = 0x7C2A;                             /* moveq #42,d6 */
+    code[n++] = 0x4E72; code[n++] = 0x2700;         /* stop #$2700 */
+    load(code, n);
+    wr32(0x02C, 0x0B00);                            /* line 1111: stop there */
+    wr16(0x0B00, 0x4E72);
+    wr16(0x0B02, 0x2700);
+    m68k_set_reg(M68K_REG_A0, 0x3000);
+    m68k_set_reg(M68K_REG_A1, 0x3200);
+    m68k_set_reg(M68K_REG_A2, 0x3300);
+    m68k_set_reg(M68K_REG_A3, 0x4000);
+    m68k_set_reg(M68K_REG_A4, 0x5000);
+    m68k_set_reg(M68K_REG_A5, 0x6000);
+    m68k_set_reg(M68K_REG_D5, 0x40);
+    m68k_execute(20000);
+    CHECK(reg(M68K_REG_PC) != 0xB04, "FMOVEM took the line 1111 exception");
+    CHECK(reg(M68K_REG_D7) == 1 && reg(M68K_REG_D6) == 42, "FMOVEM: the instructions after it ran wrong (D7 %x, D6 %x)",
+          reg(M68K_REG_D7), reg(M68K_REG_D6));
+    CHECK(rd32(0x3100) == 0x10 && rd32(0x3104) == 0x0F000000 && rd32(0x3108) == 0x12345678,
+          "FMOVEM.L to (d16,An): %08x %08x %08x, expected FPCR FPSR FPIAR in order", rd32(0x3100), rd32(0x3104),
+          rd32(0x3108));
+    CHECK(rd32(0x3200 - 12) == 0x10 && rd32(0x3200 - 8) == 0x0F000000 && rd32(0x3200 - 4) == 0x12345678,
+          "FMOVEM.L to -(An): %08x %08x %08x, expected FPCR FPSR FPIAR upwards", rd32(0x3200 - 12),
+          rd32(0x3200 - 8), rd32(0x3200 - 4));
+    CHECK(reg(M68K_REG_A1) == 0x3200, "FMOVEM.L -(An) then (An)+: A1 %06x, expected 003200", reg(M68K_REG_A1));
+    CHECK(rd32(0x3300) == 0x10 && rd32(0x3304) == 0x0F000000 && rd32(0x3308) == 0x12345678,
+          "FMOVEM.L (An)+ back: %08x %08x %08x", rd32(0x3300), rd32(0x3304), rd32(0x3308));
+    int fp_ok = 1;
+    for (int r = 0; r < 8; r++) {                   /* r + 1 as an extended value */
+        unsigned int v = r + 1, e = 0x3FFF;
+        while (!(v & 0x80000000)) {
+            v <<= 1;
+            e--;
+        }
+        e += 31;
+        fp_ok &= rd16(0x4000 + 12 * r) == e && rd32(0x4000 + 12 * r + 4) == v && rd32(0x4000 + 12 * r + 8) == 0;
+    }
+    CHECK(fp_ok, "FMOVEM.X to (An): FP0-FP7 not in order from (An) up (%04x %08x, %04x %08x)", rd16(0x4000),
+          rd32(0x4004), rd16(0x400C), rd32(0x4010));
+    CHECK(reg(M68K_REG_A4) == 0x5000 - 24 && rd32(0x5000 - 24 + 4) == 0x80000000 && rd16(0x5000 - 24) == 0x3FFF &&
+              rd16(0x5000 - 12) == 0x4000 && rd32(0x5000 - 12 + 4) == 0xC0000000,
+          "FMOVEM.X fp0/fp2 to -(An): A4 %06x, %04x %08x, %04x %08x", reg(M68K_REG_A4), rd16(0x5000 - 24),
+          rd32(0x5000 - 20), rd16(0x5000 - 12), rd32(0x5000 - 8));
+    CHECK(rd16(0x6000) == 0x4000 && rd32(0x6004) == 0x80000000,
+          "FMOVEM.X a dynamic list (FP1) to (An): %04x %08x", rd16(0x6000), rd32(0x6004));
+    CHECK(reg(M68K_REG_A3) == 0x4000 + 96 && reg(M68K_REG_D0) == 8 && reg(M68K_REG_D1) == 2,
+          "FMOVEM.X (An)+ back: A3 %06x, FP7 %d, FP1 %d", reg(M68K_REG_A3), reg(M68K_REG_D0), reg(M68K_REG_D1));
+    m68k_set_fpu(1);
+}
 #endif
 
 static void test_line_f_move16(void)
@@ -814,6 +902,7 @@ int main(void)
     test_cacr_bits();
     test_fpu_absent();
     test_fpu_save_restore();
+    test_fmovem();
 #ifdef M68K_68030
     test_movem_pd_writes(1);
 #else

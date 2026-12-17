@@ -83,6 +83,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 32. `0032` a 68030 without `m68k_set_fpu()` takes line 1111 for FPU instructions.
 33. `0033` a coprocessor other than the MMU or the FPU takes line 1111 on the 68020 and 68030.
 34. `0034` a 68030's CACR keeps its own bits (0-4, 8-13).
+35. `0035` FMOVEM: the address worked out once, the registers in their own order.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -206,6 +207,24 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   models (esp32ste's TT acts on them and clears them). The LC III to the
   Finder from System 7.5.5 again (esp32mac3's host build).
   `test_cacr_bits()` (the 68020's $0F too); every `make run-*` passes.
+- FMOVEM (`m68kfpu.c`, 2026-12-17): FPCR, FPSR and FPIAR moved one
+  `READ_EA_32()`/`WRITE_EA_32()` call a register, so with (d16,An) each
+  read a displacement word of its own: `fmovem.l fpcr/fpsr/fpiar,
+  ($186,a0)` (FreeMiNT 1.19's context save on the Atari TT, at every trap
+  of a process that had used the FPU) stored FPSR at A0 + the next
+  instruction's first word, ran on two words late and wrote through an
+  unset A2; the kernel's page tables broke and its stack overflowed. With
+  -(An) and (An)+ FPCR and FPIAR came back swapped. FMOVEM.X put every
+  register at (An)'s one address, re-read the extension words of (d8,An,Xn)
+  and the absolute modes for each register, kept FP7 lowest in memory
+  (restores agreed with saves, so that one rarely showed) and stopped at
+  dynamic lists. Both now work out the address once (-(An) down by the
+  whole size first, (An)+ up by it after), memory holds FPCR, FPSR, FPIAR
+  and FP0 to FP7 upwards in every mode, the predecrement mask is FP7..FP0
+  (bit 7 FP7), the others FP0..FP7, a dynamic list from Dn. FreeMiNT 1.19
+  on the TT runs ping, MiNT-Net and TeraDesk since (esp32ste's host build).
+  `test_fmovem()` (the 68020 and 68030 builds) fails 9 checks on the old
+  code; every `make run-*` passes.
 - MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
   static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's
   handlers, each later CPU's own checking the CPU type itself, and MOVE16

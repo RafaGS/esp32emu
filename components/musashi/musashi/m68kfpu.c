@@ -1818,33 +1818,95 @@ static void fmove_reg_mem(uint16 w2)
 		USE_CYCLES(12);
 }
 
+static uint32 fpu_control_ea(int mode, int reg, int pc_relative, int *ok);
+
+/* Where FMOVEM's registers go or come from: the address worked out once
+ * for the whole transfer (each register at the next one up, the first
+ * register at the lowest: FPCR, FPSR, FPIAR; FP0 ... FP7), -(An) moved down
+ * by the whole size first, (An)+ up by it after; *ok false for a mode the
+ * instruction doesn't take (esp32emu, 2026-12-17: fmove_fpcr() called the
+ * EA functions once a register, so `fmovem.l fpcr/fpsr/fpiar,(d16,An)` read
+ * a displacement word for each, stored FPSR 17 KB away and ran on from the
+ * wrong place: FreeMiNT 1.19's context save on the Atari TT; with -(An) and
+ * (An)+ FPCR and FPIAR came back swapped. FMOVEM.X stored every register at
+ * (An)'s one address and in reverse order)
+ */
+static uint32 fmovem_address(int ea, uint32 bytes, int to_memory, int *ok)
+{
+	int mode = (ea >> 3) & 7, reg = ea & 7;
+	*ok = 1;
+	switch (mode)
+	{
+		case 3:		// (An)+
+		{
+			uint32 addr = REG_A[reg];
+			REG_A[reg] += bytes;
+			return addr;
+		}
+		case 4:		// -(An)
+			REG_A[reg] -= bytes;
+			return REG_A[reg];
+		default:
+			return fpu_control_ea(mode, reg, !to_memory, ok);
+	}
+}
+
+/* FMOVE and FMOVEM to and from FPCR, FPSR and FPIAR (reg: bit 2 FPCR, 1
+ * FPSR, 0 FPIAR) */
 static void fmove_fpcr(uint16 w2)
 {
 	int ea = REG_IR & 0x3f;
 	int dir = (w2 >> 13) & 0x1;
 	int reg = (w2 >> 10) & 0x7;
+	int mode = (ea >> 3) & 7;
+	int n = ((reg >> 2) & 1) + ((reg >> 1) & 1) + (reg & 1);
+	uint32 *regs[3] = { &REG_FPCR, &REG_FPSR, &REG_FPIAR };
+	int i;
 
-	if (dir)	// From system control reg to <ea>
+	if (mode == 0 || mode == 1)		// Dn (one register), An (FPIAR alone)
 	{
-		if (reg & 4) WRITE_EA_32(ea, REG_FPCR);
-		if (reg & 2) WRITE_EA_32(ea, REG_FPSR);
-		if (reg & 1) WRITE_EA_32(ea, REG_FPIAR);
+		uint32 *r = mode == 0 ? &REG_D[ea & 7] : &REG_A[ea & 7];
+		for (i = 0; i < 3; i++)
+			if (reg & (4 >> i))
+			{
+				if (dir)
+					*r = *regs[i];
+				else
+					*regs[i] = *r;
+			}
 	}
-	else		// From <ea> to system control reg
+	else if (!dir && ea == 0x3c)	// #<data>: a long for each, in order
 	{
-      if (reg & 4) 
-		{
-		  REG_FPCR = READ_EA_32(ea);
-		  // JFF: need to update rounding mode from softfloat module
-		  float_rounding_mode = (REG_FPCR >> 4) & 0x3;
-		}
-		if (reg & 2) REG_FPSR = READ_EA_32(ea);
-		if (reg & 1) REG_FPIAR = READ_EA_32(ea);
+		for (i = 0; i < 3; i++)
+			if (reg & (4 >> i))
+				*regs[i] = OPER_I_32();
+	}
+	else
+	{
+		int ok;
+		uint32 addr = fmovem_address(ea, 4 * n, dir, &ok);
+		if (!ok)
+			fatalerror("M68kFPU: FMOVEM control registers: unhandled mode %d, reg %d at %08X\n", mode, ea & 7, REG_PC);
+		else
+			for (i = 0; i < 3; i++)
+				if (reg & (4 >> i))
+				{
+					if (dir)
+						m68ki_write_32(addr, *regs[i]);
+					else
+						*regs[i] = m68ki_read_32(addr);
+					addr += 4;
+				}
+	}
+	if (!dir && (reg & 4))
+	{
+		// JFF: need to update rounding mode from softfloat module
+		float_rounding_mode = (REG_FPCR >> 4) & 0x3;
 	}
 
 	if (FPU_6888X())
 	{
-		int n = ((reg >> 2) & 1) + ((reg >> 1) & 1) + (reg & 1), cpu;
+		int cpu;
 		if ((ea & 0x30) == 0)
 			cpu = dir ? 31 : 28;    /* (Dn or An) */
 		else if (ea == 0x3c)
@@ -1857,103 +1919,45 @@ static void fmove_fpcr(uint16 w2)
 		USE_CYCLES(10);
 }
 
+/* FMOVEM.X: mode bit 1 the list's order (0 predecrement: bit 7 FP7 ...
+ * bit 0 FP0; 1 postincrement or control: bit 7 FP0 ... bit 0 FP7), bit 0
+ * the list in a data register (dynamic) */
 static void fmovem(uint16 w2)
 {
-	int i;
+	int i, ok;
 	int ea = REG_IR & 0x3f;
 	int dir = (w2 >> 13) & 0x1;
 	int mode = (w2 >> 11) & 0x3;
-	int reglist = w2 & 0xff;
+	int list = (mode & 1) ? (REG_D[(w2 >> 4) & 7] & 0xff) : (w2 & 0xff);
+	int n = 0;
 
+	for (i = 0; i < 8; i++)
+		n += (list >> i) & 1;
 	if (FPU_6888X())
 	{
-		int list = (mode & 1) ? (REG_D[(w2 >> 4) & 7] & 0xff) : reglist, n = 0, cpu;
-		for (i = 0; i < 8; i++)
-			n += (list >> i) & 1;
-		cpu = dir ? 37 + 25 * n : 35 + 31 * n;
+		int cpu = dir ? 37 + 25 * n : 35 + 31 * n;
 		if (mode & 1)
 			cpu += 14;              /* (a dynamic list) */
 		fpu_time(cpu + (m68ki_cpu.has_fpu == 2 ? 2 : 0), 6, 0);
 	}
 
-	if (dir)	// From FP regs to mem
+	uint32 addr = fmovem_address(ea, 12 * n, dir, &ok);
+	if (!ok)
 	{
-		switch (mode)
-	{
-	  	case 2:		// (JFF): Static register list, postincrement or control addressing mode.     
-	    {
-	      int imode = (ea >> 3) & 0x7;
-	      int reg = (ea & 0x7);
-	      int di_mode = imode == 5;	      
-	      uint32 di_mode_ea = di_mode ? (REG_A[reg]+MAKE_INT_16(m68ki_read_imm_16())) : 0;
-	      for (i=0; i < 8; i++)
-			{
-			  if (reglist & (1 << i))
-			    {
-			      WRITE_EA_FPE(imode,reg, REG_FP[7-i],di_mode_ea);
-			      FPU_CYCLES(2);
-			      if (di_mode)
-				{
-				  di_mode_ea += 12;
-				}
-		    	}
-			}
-	      break;
-	   	 }
-			case 0:		// Static register list, predecrement addressing mode
-			{
-	      int imode = (ea >> 3) & 0x7;
-	      int reg = (ea & 0x7);
-	      // the "di_mode_ea" parameter kludge is required here else WRITE_EA_FPE would have
-	      // to call EA_AY_DI_32() (that advances PC & reads displacement) each time
-	      // when the proper behaviour is 1) read once, 2) increment ea for each matching register
-	      // this forces to pre-read the mode (named "imode") so we can decide to read displacement, only once
-	      int di_mode = imode == 5;	      
-	      uint32 di_mode_ea =  di_mode ? (REG_A[reg]+MAKE_INT_16(m68ki_read_imm_16())) : 0;
-				for (i=0; i < 8; i++)
-				{
-					if (reglist & (1 << i))
-					{
-		 			    WRITE_EA_FPE(imode,reg, REG_FP[i],di_mode_ea);
-						FPU_CYCLES(2);
-					    if (di_mode)
-						{
-						  di_mode_ea += 12;
-						}
-					}
-				}
-				break;
-			}
-
-			default:	fatalerror("040fpu0: FMOVEM: mode %d unimplemented at %08X\n", mode, REG_PC-4);
-		}
+		fatalerror("M68kFPU: FMOVEM.X: unhandled mode %d, reg %d at %08X\n", (ea >> 3) & 7, ea & 7, REG_PC);
+		return;
 	}
-	else		// From mem to FP regs
+	for (i = 0; i < 8; i++)			// FP0 first, at the lowest address
 	{
-		switch (mode)
+		int bit = (mode & 2) ? 0x80 >> i : 1 << i;
+		if (list & bit)
 		{
-			case 2:		// Static register list, postincrement addressing mode
-			{
-		      int imode = (ea >> 3) & 0x7;
-		      int reg = (ea & 0x7);
-		      int di_mode = imode == 5;	    
-		      uint32 di_mode_ea = di_mode ? (REG_A[reg]+MAKE_INT_16(m68ki_read_imm_16())) : 0;
-				for (i=0; i < 8; i++)
-				{
-					if (reglist & (1 << i))
-					{
-		   			   	REG_FP[7-i] = READ_EA_FPE(imode,reg,di_mode_ea);
-						FPU_CYCLES(2);
-					    if (di_mode)
-						{
-						  di_mode_ea += 12;
-						}
-					}
-				}
-				break;
-			}
-
-			default:	fatalerror("040fpu0: FMOVEM: mode %d unimplemented at %08X\n", mode, REG_PC-4);
+			if (dir)
+				store_extended_float80(addr, REG_FP[i]);
+			else
+				REG_FP[i] = load_extended_float80(addr);
+			addr += 12;
+			FPU_CYCLES(2);
 		}
 	}
 }
