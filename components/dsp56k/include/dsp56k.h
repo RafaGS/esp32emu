@@ -13,8 +13,9 @@
  * the bit (fractional multiply, 56-bit accumulate, convergent rounding,
  * scaling, limiting, the CCR) [3], the AGU's linear, modulo and
  * reverse-carry arithmetic, the 15-level system stack, DO and REP loops, a
- * change of OMR's memory map taking effect two and three instructions
- * later [5 (2)], fast and long interrupts with their priorities [6]. Not
+ * change of OMR's memory map taking effect for data at the next
+ * instruction (as SIM56000 does) and for fetches three later [5 (2)],
+ * fast and long interrupts with their priorities [6]. Not
  * modelled (2026-12-07): an AGU register written by a move being seen one
  * instruction late by address generation [5 (1)] (programs from Motorola's
  * assembler avoid relying on it), the interrupt mask's latency, port A's
@@ -23,8 +24,7 @@
  * besides those: on a DO loop's last pass the instructions at LA-1 and LA
  * already see LF, LA, LC, SP restored (the end is taken at LA's fetch), a REP
  * at LA-2 repeating a multi-cycle instruction (SIM56000 ends the loop early),
- * OMR's data map (one instruction late here as UM 8.1.1 says, at once in
- * SIM56000), and reserved encodings (duplicate destinations, reserved bits).
+ * and reserved encodings (duplicate destinations, reserved bits).
  *
  * Time is counted in oscillator clocks (an instruction cycle is 2), since
  * power-on: `clk`. dsp56k_run() runs instructions until `until`.

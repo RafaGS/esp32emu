@@ -1298,7 +1298,7 @@ class Gen:
                 if (b.reads_ssh or b.ctrlr & {'ssh', 'ssl'}) and 'sp' in prev.ctrlw:
                     need = True
                 if 'omr' in prev.ctrlw:
-                    need = True                         # (the data map: one instruction late, KNOWN below)
+                    need = True                         # (the fetch map changes two instructions on)
                 if need and prev.kind != 'rep':
                     out.append(Ins('nop'))
             out.append(b)
@@ -1691,18 +1691,6 @@ def fmt(v):
 # known differences: (name, test(entry) -> bool, explanation)
 # ---------------------------------------------------------------------------
 
-OMR_WRITE = re.compile(r'^(ori|andi)\s.*,omr$|^(movec|movem|movep)\s.*,omr$|^b(set|clr|chg)\s.*,omr$', re.I)
-MEM_OPERAND = re.compile(r'\b[xylp]:', re.I)
-
-
-def omr_then_memory(e):
-    """An OMR write right before a memory access: SIM56000 switches the data map at once, the manual (and
-    the core) for the instruction after next [UM 8.1.1 case 1: ORI #4,OMR / MOVE X:$100,A reads external
-    RAM]"""
-    code = [l.strip() for l in e['case']['code'] if not l.strip().endswith(':')]
-    return any(OMR_WRITE.match(a) and MEM_OPERAND.search(b) for a, b in zip(code, code[1:]))
-
-
 def end_exception(e):
     """The simulator stopped at an exception vector it was about to run when the program ended (the core
     takes an exception before the next instruction): interrupt latency, not modelled"""
@@ -1817,9 +1805,6 @@ KNOWN = [
      runs_duplicate(e),
      'a parallel move writing the register the ALU (or the other move) writes: "NOT allowed" [FM A.7], no '
      'result defined; SIM56000 halts after running one, the core runs it (the move wins)'),
-    ('sim-quirk: OMR data map at once', omr_then_memory,
-     'SIM56000 applies a new OMR (DE) to the next instruction\'s data access; UM 8.1.1 case 1 says that one '
-     'still sees the old map (the core does that)'),
 ]
 
 

@@ -231,8 +231,8 @@ case('SSH push and pop', '\tmovec\tx0,ssh\n\tmovec\tssh,y0', {'X0': 0x1234}, exp
 case('X ROM: mu-law (DE)', '\tori\t#4,omr\n\tnop\n\tmove\tx:$100,x0\n\tmove\tx:$17f,x1',
      expect={'X0': 0x7D7C00, 'X1': 0})
 case('Y ROM: sine', '\tori\t#4,omr\n\tnop\n\tmove\ty:$140,x0\n\tmove\ty:$1c0,x1', expect={'X0': 0x7FFFFF, 'X1': 0x800000})
-case('OMR: the map one instruction late', '\tori\t#4,omr\n\tmove\tx:$100,x0', {}, {'X:100': 0x111111},
-     expect={'X0': 0x111111})
+case('OMR: the data map at once (SIM56000; the Falcon\'s Sexy Eyes reads the ROM right after)',
+     '\tori\t#4,omr\n\tmove\tx:$100,x0', {}, {'X:100': 0x111111}, expect={'X0': 0x7D7C00})
 
 
 # ---- the AGU's modulo arithmetic against SIM56000 (diff_sim.py, 2026-12-07): Nn signed, the wrap

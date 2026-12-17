@@ -1041,8 +1041,14 @@ static void set_omr(dsp56k_t *d, uint8_t v)
         d->attn = true;
         d->omr = v;
         build_waits(d);                                 /* (the waits by the OMR now, the map later) */
-        d->omr_data_delay = 2;                          /* the map: data two instructions on, */
-        d->omr_fetch_delay = 3;                         /* fetches three [5 (2)] */
+        /* The map: data from the next instruction on, as Motorola's SIM56000
+         * has it (UM 8.1.1 case 1 asks for a NOP before the new map's data
+         * accesses, and the core made the next one see the old map: the
+         * Falcon's Sexy Eyes reads the sine ROM right after ORI #4,OMR, got
+         * the RAM's 0 for cos Y, and its eyes came out edge-on; Hatari and
+         * SIM56000 switch at once), fetches three on [5 (2)] */
+        d->omr_data_delay = 1;
+        d->omr_fetch_delay = 3;
     }
 }
 
