@@ -1003,7 +1003,17 @@ boards send none of them and their page reads as before.
   start) and the rest LP SRAM. After a change that takes internal RAM,
   look at esp32ami's speed on the board; a task stack's address says
   where it went. (A transfer task's stack there cut the Tab5's uploads
-  from 0.74 to 0.45 MB/s, 2026-12-04.)
+  from 0.74 to 0.45 MB/s, 2026-12-04.) It happened again (2026-12-05 to
+  12-17): the web server's two transfer stacks (4 KB each, main SRAM since
+  2026-12-04) left the emulation stack too little from 640cbc9 on, and
+  esp32ami ran its Workbench at 40% (core 1 100%, the samples on the ROM
+  setjmp's first FPU store: Musashi's one setjmp a slice); found on the
+  board by bisecting (esp32ami 121906c with esp32emu's commits since
+  2026-11-28) and reading core 1's stack pointer through OpenOCD. Since
+  then `make_task()` (`emu.c`) asks for DMA-capable internal RAM on the
+  P4, the main SRAM alone, else PSRAM (with a warning), and the transfer
+  stacks are in PSRAM (as fast for transfers: the table in "SD under
+  memory pressure").
 - **Plain `malloc()` under 16 KB drains internal RAM before PSRAM**
   (2026-12-04, TODO 1): `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` (16384)
   sends it to internal RAM while any is left, and only then to PSRAM, with
@@ -1321,8 +1331,10 @@ callers). `sd_soak.py --before 'h 1' --stop 'h 0' --console FILE` runs it.
   requests from a queue (`web.c`), their stacks where `TRANSFER_CAPS`
   says, else in PSRAM at priority 4 (a transfer alone takes the other).
   The S3: RTC RAM (one 6 KB stack fits; the second in PSRAM). The P4:
-  internal RAM, 4 KB each (its LP RAM is slow from the main cores:
-  uploads 0.45 MB/s). A transfer used at most 2.6 KB of stack. On the
+  PSRAM, 4 KB each, since 2026-12-17 (as fast as internal RAM in the
+  table below; internal from 2026-12-04, they took the main SRAM the
+  emulation stack needed, see "Internal RAM that runs out"; its LP RAM is
+  slow from the main cores: uploads 0.45 MB/s). A transfer used at most 2.6 KB of stack. On the
   Tab5, `tab5.c` points esp_hosted's `g_hosted_osi_funcs._h_malloc` at a
   PSRAM-first allocator before the radio starts (esp_hosted is a managed
   component: not patched in place).

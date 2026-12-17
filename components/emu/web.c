@@ -92,7 +92,7 @@
 #define TRANSFER_CAPS   MALLOC_CAP_RTCRAM
 #else
 #define TRANSFER_STACK  4096
-#define TRANSFER_CAPS   (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define TRANSFER_CAPS   (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #endif
 
 static const char *TAG = "web";
@@ -751,9 +751,11 @@ static esp_err_t disk_get_work(httpd_req_t *req)
  * 12 bytes while one ran (TODO 1; the SD card, WiFi and I2S allocate from
  * it). The S3's stack is in its RTC RAM (8 KB, internal, out of DMA's
  * reach; one fits): in PSRAM a disk-heavy machine evicts it from the cache
- * (downloads 0.12-0.13 MB/s, 0.12-0.15 from RTC RAM). The P4's are in internal
- * RAM, which has room since esp_hosted's packets went to PSRAM (tab5.c):
- * its LP RAM is slow from the main cores (uploads 0.45 MB/s against 0.74).
+ * (downloads 0.12-0.13 MB/s, 0.12-0.15 from RTC RAM). The P4's are in PSRAM,
+ * as fast there as in internal RAM (uploads 0.72-0.75 MB/s against
+ * 0.68-0.74; its LP RAM 0.45): in internal RAM their 8 KB took the main
+ * SRAM the emulation task's stack needs, which then went to the slow LP
+ * RAM (esp32ami at 40%, 2026-12-05 to 12-17; emu.c's make_task()).
  * A transfer used at most 2.6 KB of stack. They read and write the SD card
  * and the network only: a PSRAM stack must never be in use while the cache
  * is off (a flash write: NVS).

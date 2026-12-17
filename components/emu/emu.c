@@ -1104,17 +1104,32 @@ static void hid_mouse(int dx, int dy, uint8_t buttons)
 /* A task with its stack in internal RAM, else in PSRAM: a machine that took
  * most of the internal RAM (esp32sgi's CPU caches, 2026-12-05: 3 KB left at
  * Start) had no emulation task, unnoticed: "running", no frames, and the
- * setup corner waiting for a frame for ever
+ * setup corner waiting for a frame for ever. On the P4 "internal" is the
+ * main SRAM alone: the heap's LP SRAM (0x50108000, 32 KB) is internal too
+ * but slow from the main cores, and with the main SRAM short a plain
+ * xTaskCreatePinnedToCore() put the emulation task's stack there without a
+ * word (esp32ami at 40% from 2026-12-05 to 12-17: the web server's transfer
+ * stacks had taken the room). Only the main SRAM is DMA-capable there.
  */
 static bool make_task(TaskFunction_t fn, const char *name, uint32_t stack, void *arg, UBaseType_t prio,
                       TaskHandle_t *handle, BaseType_t core)
 {
+#if CONFIG_IDF_TARGET_ESP32P4
+    if (xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, handle, core,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) == pdPASS) {
+        return true;
+    }
+    ESP_LOGW(TAG, "%s task: main SRAM short (%u free, largest block %u): its stack in PSRAM", name,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+#else
     if (xTaskCreatePinnedToCore(fn, name, stack, arg, prio, handle, core) == pdPASS) {
         return true;
     }
     ESP_LOGW(TAG, "%s task: internal RAM short (%u free, largest block %u): its stack in PSRAM", name,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+#endif
     if (xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, handle, core,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
         return true;
