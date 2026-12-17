@@ -1,0 +1,50 @@
+From 2751573bc2c18d752bf3627917bd43abd2e30bb1 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 17 Dec 2026 07:56:32 +0100
+Subject: [PATCH] MOVEM.L to -(An) a long at a time on the 68030 and up
+
+Each register went out as two word writes, the low one first, as a 68000
+does; a 68030 writes the long in one access, as every other long write
+in Musashi already did. The Atari TT charges its memories by the access,
+and GEMBench's RAM test (MOVEM.L to -(An) half the time) paid for twice
+the writes. The 68000 and the 68020/68EC020 as before: esp32ami's
+translator writes two words for its 68EC020 and its jit_test checks it
+against Musashi (with the 68020 included, 20 of 8312 cases differed;
+esp32ami's host tests all pass as it is). Regenerated.
+
+test_movem_pd_writes(): 2 long writes on the 68030, 4 word writes on the
+68000 and the 68020.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k_in.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/m68k_in.c b/m68k_in.c
+index 300d932..14046bb 100644
+--- a/m68k_in.c
++++ b/m68k_in.c
+@@ -7175,8 +7175,18 @@ M68KMAKE_OP(movem, 32, re, pd)
+ 		if(register_list & (1 << i))
+ 		{
+ 			ea -= 4;
+-			m68ki_write_16(ea+2, REG_DA[15-i] & 0xFFFF );
+-			m68ki_write_16(ea, (REG_DA[15-i] >> 16) & 0xFFFF );
++			/* (esp32emu: the 68030 and up write each long in one access,
++			 * as everywhere else (the Atari TT charges its memories by the
++			 * access); the 68000 two words, the low one first, and the
++			 * 68020 too, as before: esp32ami's translator does the same
++			 * for its 68EC020 and is checked against this) */
++			if(CPU_TYPE_IS_030_PLUS(CPU_TYPE))
++				m68ki_write_32(ea, REG_DA[15-i]);
++			else
++			{
++				m68ki_write_16(ea+2, REG_DA[15-i] & 0xFFFF );
++				m68ki_write_16(ea, (REG_DA[15-i] >> 16) & 0xFFFF );
++			}
+ 			count++;
+ 		}
+ 	AY = ea;
+-- 
+2.54.0 (Apple Git-157)
+

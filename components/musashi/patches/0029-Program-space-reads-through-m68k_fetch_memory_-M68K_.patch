@@ -1,0 +1,86 @@
+From 5c9d3b1508dbc58da172590d0b97a5b2a7e556fc Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 17 Dec 2026 07:56:32 +0100
+Subject: [PATCH] Program-space reads through m68k_fetch_memory_*()
+ (M68K_FETCH_CALLBACKS)
+
+With -DM68K_FETCH_CALLBACKS every read with function code 2 or 6
+(opcodes, extension words, PC-relative operands) goes to the machine's
+m68k_fetch_memory_8/16/32() after the MMU's translation, data reads to
+m68k_read_memory_*() as before: what a 68030's instruction cache sees.
+The Atari TT (sdltt, esp32ste's ST_TT build) times its caches and
+memories by them. M68K_SEPARATE_READS can't serve there: its immediate
+reads skip the MMU. The test inlines away for data reads.
+
+test_fetch_reads() in run-030's second build: opcodes, extension words
+and a PC-relative operand through the fetch callbacks, an absolute one
+through the data ones (all three checks fail with the routing planted
+wrong).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ m68k.h    | 10 ++++++++++
+ m68kcpu.h | 12 ++++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/m68k.h b/m68k.h
+index f2fffd1..f87e7e3 100644
+--- a/m68k.h
++++ b/m68k.h
+@@ -194,6 +194,16 @@ unsigned int  m68k_read_pcrelative_8(unsigned int address);
+ unsigned int  m68k_read_pcrelative_16(unsigned int address);
+ unsigned int  m68k_read_pcrelative_32(unsigned int address);
+ 
++/* esp32emu: M68K_FETCH_READS (m68kconf.h, -DM68K_FETCH_CALLBACKS): every
++ * read in program space (opcodes, extension words, PC-relative operands)
++ * through these instead, after the MMU's translation, as a 68020/030's
++ * instruction cache sees them (the Atari TT's, sdltt); data reads stay
++ * with m68k_read_memory_*()
++ */
++unsigned int  m68k_fetch_memory_8(unsigned int address);
++unsigned int  m68k_fetch_memory_16(unsigned int address);
++unsigned int  m68k_fetch_memory_32(unsigned int address);
++
+ /* Memory access for the disassembler */
+ unsigned int m68k_read_disassembler_8  (unsigned int address);
+ unsigned int m68k_read_disassembler_16 (unsigned int address);
+diff --git a/m68kcpu.h b/m68kcpu.h
+index fe9cd2e..00e4710 100644
+--- a/m68kcpu.h
++++ b/m68kcpu.h
+@@ -1526,6 +1526,10 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
+ 	    address = pmmu_translate(address, fc, 0);
+ #endif
+ 
++#if M68K_FETCH_READS
++	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
++		return m68k_fetch_memory_8(ADDRESS_68K(address));
++#endif
+ 	return m68k_read_memory_8(ADDRESS_68K(address));
+ }
+ static inline uint m68ki_read_16_fc(uint address, uint fc)
+@@ -1540,6 +1544,10 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
+ 	    address = pmmu_translate(address, fc, 0);
+ #endif
+ 
++#if M68K_FETCH_READS
++	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
++		return m68k_fetch_memory_16(ADDRESS_68K(address));
++#endif
+ 	return m68k_read_memory_16(ADDRESS_68K(address));
+ }
+ static inline uint m68ki_read_32_fc(uint address, uint fc)
+@@ -1554,6 +1562,10 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
+ 	    address = pmmu_translate(address, fc, 0);
+ #endif
+ 
++#if M68K_FETCH_READS
++	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
++		return m68k_fetch_memory_32(ADDRESS_68K(address));
++#endif
+ 	return m68k_read_memory_32(ADDRESS_68K(address));
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
