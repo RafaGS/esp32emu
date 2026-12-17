@@ -6,8 +6,9 @@
  * control port (WR0's pointer, then the register pointed at) and a data
  * port (the transmit and receive buffers); the baud rate generator and the
  * clock modes time each character; the receiver's three-byte FIFO; the
- * interrupt pending bits (receive, transmit, external/status) and the
- * master interrupt enable; RR2's vector, modified by status in channel B.
+ * interrupt pending bits (receive, transmit, external/status: DCD, CTS,
+ * break and the baud rate generator's zero count) and the master
+ * interrupt enable; RR2's vector, modified by status in channel B.
  *
  * Not here: the synchronous modes (SDLC, bisync: CRC, hunt, flags), the
  * DPLL, DMA requests (wait/request pins), the interrupt acknowledge cycle's
@@ -61,6 +62,9 @@ typedef struct {
     bool dcd, cts, brk;
     bool ext_ip;
     uint8_t rr0_latched;            /* RR0's status bits held while ext_ip */
+    /* the baud rate generator's zero count (an external/status source) */
+    uint64_t brg_start;             /* when its count began (its enable, a new time constant) */
+    uint64_t zc_next;               /* the zero count that will set ext_ip (UINT64_MAX: none armed) */
 } z8530_channel_t;
 
 typedef struct {

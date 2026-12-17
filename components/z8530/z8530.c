@@ -2,8 +2,8 @@
  * The Z8530 SCC, asynchronous mode (z8530.h), from Zilog's SCC/ESCC User
  * Manual: its write registers WR0-WR15, read registers RR0-RR3, RR8, RR10,
  * RR12, RR13, RR15 (the NMOS part's images at RR4-RR7, RR9, RR11, RR14),
- * the commands in WR0 and WR9, the baud rate generator, the interrupt
- * pending bits and RR2's vector modified by status.
+ * the commands in WR0 and WR9, the baud rate generator (its zero count
+ * too), the interrupt pending bits and RR2's vector modified by status.
  */
 #include <string.h>
 #include "z8530.h"
@@ -38,6 +38,51 @@ static uint64_t char_time(const z8530_t *s, const z8530_channel_t *c, bool rx)
     int bits = rx ? ((const uint8_t[]){ 5, 7, 6, 8 })[wr[3] >> 6] : ((const uint8_t[]){ 5, 7, 6, 8 })[(wr[5] >> 5) & 3];
     int halves = 2 * (1 + bits + (wr[4] & 1)) + ((const uint8_t[]){ 2, 2, 3, 4 })[(wr[4] >> 2) & 3];
     return ((uint64_t)s->cfg.time_hz * (uint64_t)halves * den + num) / (2 * num);
+}
+
+/* ---- The baud rate generator's zero count ----
+ *
+ * The counter counts its clock (PCLK or RTxC, WR14 bit 1) down from the
+ * time constant (WR12, WR13) and reloads it at each zero, so a zero count
+ * comes every TC + 2 of its clocks from the enable (WR14 bit 0): "the
+ * output toggles at each zero count", the rate clock / (2 (TC + 2)). With
+ * ZC IE (WR15 bit 1) and the external/status interrupts on (WR1 bit 0), a
+ * zero count sets the external/status interrupt pending bit, latched as
+ * the other sources are (RR0's zero count bit itself only lasts the count:
+ * read as 0). FreeMiNT's SCC driver counts 40 of them against the 200 Hz
+ * clock to learn the chip's PCLK. Only a source armed so becomes an event:
+ * a machine whose driver never sets ZC IE plans none.
+ */
+
+static uint32_t brg_clock(const z8530_t *s, const z8530_channel_t *c)
+{
+    if (!(c->wr[14] & 0x01)) {
+        return 0;
+    }
+    return (c->wr[14] & 0x02) ? s->cfg.pclk : s->cfg.rtxc;
+}
+
+/* The first zero count after `now`, in the machine's time (exact, without
+ * overflowing: the elapsed time split into whole seconds and the rest) */
+static uint64_t zc_after(const z8530_t *s, const z8530_channel_t *c, uint64_t now)
+{
+    uint64_t clk = brg_clock(s, c), hz = s->cfg.time_hz;
+    uint64_t tc2 = (uint64_t)(c->wr[12] | c->wr[13] << 8) + 2;
+    uint64_t e = now > c->brg_start ? now - c->brg_start : 0;
+    /* zero counts so far: floor(e * clk / (tc2 * hz)) */
+    uint64_t a = e / hz, b = e % hz;
+    uint64_t A = a * clk;
+    uint64_t k = A / tc2 + ((A % tc2) * hz + b * clk) / (tc2 * hz);
+    /* the next one's time: brg_start + ceil((k + 1) * tc2 * hz / clk) */
+    uint64_t K = (k + 1) * tc2;
+    uint64_t t = c->brg_start + (K / clk) * hz + ((K % clk) * hz + clk - 1) / clk;
+    return t > now ? t : now + 1;
+}
+
+static void zc_plan(z8530_t *s, z8530_channel_t *c)
+{
+    bool armed = (c->wr[15] & 0x02) && (c->wr[1] & 0x01) && !c->ext_ip && brg_clock(s, c) && s->cfg.time_hz;
+    c->zc_next = armed ? zc_after(s, c, s->now) : NEVER;
 }
 
 /* ---- The transmitter ---- */
@@ -216,6 +261,7 @@ static void channel_reset(z8530_t *s, z8530_channel_t *c, bool hard)
     c->rx_overrun = c->rx_first = false;
     c->rx_next = NEVER;
     c->ext_ip = false;
+    c->zc_next = NEVER;                             /* (WR14's BRG enable and WR15's ZC IE cleared) */
     (void)s;
 }
 
@@ -236,6 +282,7 @@ void z8530_init(z8530_t *s, const z8530_config_t *cfg)
     for (int ch = 0; ch < 2; ch++) {
         s->ch[ch].dcd = s->ch[ch].cts = true;
         s->ch[ch].rx_next = NEVER;
+        s->ch[ch].zc_next = NEVER;
     }
     z8530_reset(s, 0);
 }
@@ -252,6 +299,9 @@ uint64_t z8530_next_event(const z8530_t *s)
         }
         if (c->rx_next < t) {
             t = c->rx_next;
+        }
+        if (c->zc_next < t) {
+            t = c->zc_next;
         }
     }
     return t;
@@ -273,6 +323,13 @@ void z8530_sync(z8530_t *s, uint64_t now)
             if (c->rx_next == t) {
                 rx_land(s, c);
             }
+            if (c->zc_next == t) {
+                if (!c->ext_ip) {
+                    c->ext_ip = true;               /* a zero count: latched with the status */
+                    c->rr0_latched = rr0_live(c);
+                }
+                c->zc_next = NEVER;                 /* (until the pending bit is reset) */
+            }
         }
     }
     s->now = now > s->now ? now : s->now;
@@ -290,7 +347,7 @@ static void write_reg(z8530_t *s, int ch, int reg, uint8_t v)
         c->ptr = (uint8_t)(v & 7);
         switch ((v >> 3) & 7) {
         case 1: c->ptr |= 8; break;                 /* point high */
-        case 2: c->ext_ip = false; break;           /* reset external/status interrupts */
+        case 2: c->ext_ip = false; zc_plan(s, c); break;    /* reset external/status interrupts */
         case 4: c->rx_first = true; break;          /* enable interrupt on next Rx character */
         case 5: c->tx_ip = false; c->tx_armed = false; break;   /* reset Tx interrupt pending */
         case 6: c->rx_overrun = false; break;       /* error reset */
@@ -303,6 +360,7 @@ static void write_reg(z8530_t *s, int ch, int reg, uint8_t v)
             c->rx_first = true;                     /* (first-character mode chosen: armed) */
         }
         c->wr[1] = v;
+        zc_plan(s, c);
         break;
     case 2:
         s->wr2 = v;
@@ -326,6 +384,19 @@ static void write_reg(z8530_t *s, int ch, int reg, uint8_t v)
     case 5:
         c->wr[5] = v;
         tx_start(s, c, s->now);
+        break;
+    case 12: case 13: case 14: {
+        bool was = brg_clock(s, c) != 0;
+        c->wr[reg] = v;
+        if (reg != 14 || !was) {
+            c->brg_start = s->now;                  /* counting from the enable or the new constant */
+        }
+        zc_plan(s, c);
+        break;
+    }
+    case 15:
+        c->wr[15] = v;
+        zc_plan(s, c);
         break;
     default:
         c->wr[reg] = v;
@@ -403,6 +474,7 @@ void z8530_set_lines(z8530_t *s, int ch, bool dcd, bool cts, bool brk, uint64_t 
     if ((changed & c->wr[15] & 0xA8) && (c->wr[1] & 0x01) && !c->ext_ip) {
         c->ext_ip = true;                           /* latched with the new status */
         c->rr0_latched = rr0_live(c);
+        c->zc_next = NEVER;
     }
     update_irq(s);
 }
