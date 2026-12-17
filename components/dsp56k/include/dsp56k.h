@@ -277,6 +277,7 @@ struct dsp56k {
         uint32_t rx, tx;            /* RX and TX registers */
         uint32_t last_tx;           /* the word sent last (an underrun sends it again) */
         bool tsr;                   /* TSR written since the last slot (high-Z) */
+        bool tx_live;               /* the transmitter enabled for this frame: TE set at its frame sync */
     } ssi;
     struct {                        /* SCI [UM 11.2] */
         uint16_t scr, sccr;

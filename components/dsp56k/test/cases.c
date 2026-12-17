@@ -298,6 +298,28 @@ static void test_peripherals(void)
     CHECK("SSI: underrun sends the last word again", out == 0x123456 && (f & DSP56K_SSI_TX_UNDERRUN), 1);
     CHECK("SSI: overrun keeps the old word, ROE", s_d.ssi.rx == 0xABCDEF && (s_d.ssi.sr & 0x20), 1);
 
+    /* TE set within a frame: the transmitter waits for the next frame sync
+       [UM 11.3.3.2] (no word sent, no underrun before it), then sends; TE
+       cleared stops it at once (a Falcon demo set TE a few instructions
+       before its handler wrote TX, with no underrun handler) */
+    fresh(0);
+    s_d.pcc = 0x1F8;
+    s_d.ssi.crb = 0x1000;                               /* TE, mid-frame */
+    out = dsp56k_ssi_slot(&s_d, 0, 0, &f);
+    CHECK("SSI: TE mid-frame: no word, no underrun", f == 0 && !(s_d.ssi.sr & 0x10) && (s_d.ssi.sr & 0x40), 1);
+    s_d.ssi.tx = 0x0A0B0C;
+    s_d.ssi.sr &= (uint8_t)~0x40;
+    out = dsp56k_ssi_slot(&s_d, 0, DSP56K_SSI_FIRST, &f);
+    CHECK("SSI: ... at the frame sync it sends", out == 0x0A0B0C && (f & DSP56K_SSI_TX_VALID) && (s_d.ssi.sr & 0x40), 1);
+    out = dsp56k_ssi_slot(&s_d, 0, 0, &f);
+    CHECK("SSI: ... then the frame's next slot underruns", (f & DSP56K_SSI_TX_UNDERRUN) && (s_d.ssi.sr & 0x10), 1);
+    s_d.ssi.crb = 0;
+    s_d.ssi.sr &= (uint8_t)~0x10;
+    out = dsp56k_ssi_slot(&s_d, 0, 0, &f);
+    s_d.ssi.crb = 0x1000;
+    out = dsp56k_ssi_slot(&s_d, 0, 0, &f);
+    CHECK("SSI: TE cleared and set again mid-frame: waits again", f == 0 && !(s_d.ssi.sr & 0x10), 1);
+
     /* the host interface: a DSP word to the host (HTX -> RX), HF2/HF3 */
     fresh(0);
     s_d.pc = 0x100;
@@ -346,7 +368,7 @@ static void test_spin(void)
     CHECK("spin: TDE poll passes to the run's end in one step", n, 1);
     CHECK("spin: ... whole turns of the loop", s_d.clk >= t0 + 10000 && s_d.clk < t0 + 10000 + 6 && s_d.pc == 0x100, 1);
     unsigned f;
-    dsp56k_ssi_slot(&s_d, 0, 0, &f);                    /* the slot sends: TDE */
+    dsp56k_ssi_slot(&s_d, 0, DSP56K_SSI_FIRST, &f);     /* the slot (a frame's first) sends: TDE */
     steps_to(s_d.clk + 100);
     CHECK("spin: TDE set, on to STOP", s_d.wait_state == 2 && s_d.pc == 0x103, 1);
 

@@ -1732,6 +1732,7 @@ void dsp56k_host_write(dsp56k_t *d, int reg, uint8_t v)
 
 static void ssi_reset(dsp56k_t *d)
 {
+    d->ssi.tx_live = false;
     d->ssi.cra = d->ssi.crb = 0;
     d->ssi.sr = SSISR_TDE;
     d->ssi.tsr = false;
@@ -1753,7 +1754,19 @@ uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *
     } else {
         d->ssi.sr &= (uint8_t)~0x0C;
     }
-    if (d->ssi.crb & SSI_TE) {
+    /* "When TE is set and a frame sync is detected, the transmit portion of
+     * the SSI is enabled for that frame" [UM 11.3.3.2]: TE set within a
+     * frame waits for the next one's first slot. A Falcon demo (Ribbit)
+     * sets TE with TIE a few instructions before its handler writes TX and
+     * has no handler for the underrun's exception vector: enabled at once,
+     * the next of its 8 slots a frame underran and that vector ran forever
+     */
+    if (!(d->ssi.crb & SSI_TE)) {
+        d->ssi.tx_live = false;
+    } else if (rx_flags & DSP56K_SSI_FIRST) {
+        d->ssi.tx_live = true;
+    }
+    if (d->ssi.tx_live) {
         if (d->ssi.tsr) {
             d->ssi.tsr = false;
         } else if (d->ssi.sr & SSISR_TDE) {
