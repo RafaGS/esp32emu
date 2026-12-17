@@ -556,7 +556,7 @@ int main(void)
         uint32_t iss2 = g32(fr.l4 + 4);
         int s2 = accept(l2, NULL, NULL);
         uint32_t una2 = 50001, nxt2 = 50001;
-        int read2 = 0, partial = 0;
+        int read2 = 0, partial = 0, refused = 0;
         send_tcp(GW, 1030, p2, 50001, iss2 + 1, 0x10, 8192, NULL, 0);
         for (int i = 0; i < 200000 && read2 < SLOW; i++) {
             while (nxt2 - una2 + 1400 <= 32768 && nxt2 - 50001 < SLOW) {
@@ -578,6 +578,7 @@ int main(void)
                 }
             }
             if (una2 != nxt2) {
+                refused++;
                 nxt2 = una2;                            /* (the rest again, at once) */
             }
             if (nxt2 - 50001 >= SLOW || i > 2000) {     /* (the host reads only after a while) */
@@ -588,7 +589,15 @@ int main(void)
             }
         }
         check(read2 == SLOW && !memcmp(src2, dst2, SLOW), "slow host: 3 MB in order, nothing lost");
+        (void)partial;
+        (void)refused;
+#ifdef __linux__
         check(partial > 0, "slow host: the host's socket took part of a segment (acknowledged as far)");
+#else
+        /* (BSD's and macOS's sockets take a send below their low-water
+           mark, 2048 bytes, whole or not at all: never part of a segment) */
+        check(refused > 0, "slow host: the host's socket refused whole segments (sent again from the acknowledgement)");
+#endif
         send_tcp(GW, 1030, p2, nxt2, iss2 + 1, 0x04, 0, NULL, 0);
         close(s2);
         close(l2);
