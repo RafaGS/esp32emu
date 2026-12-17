@@ -81,6 +81,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 30. `0030` MOVEM.L to -(An) a long at a time on the 68030 and up.
 31. `0031` a 68881's and a 68882's own instruction times.
 32. `0032` a 68030 without `m68k_set_fpu()` takes line 1111 for FPU instructions.
+33. `0033` a coprocessor other than the MMU or the FPU takes line 1111 on the 68020 and 68030.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -180,6 +181,19 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   too), the frames as before (a null frame after a reset, else the 68881's
   IDLE frame). `test/host_test.c`'s `test_fpu_save_restore()` (the 68020
   and the new `run-030` builds) fails on the old code; every `make run-*`
+  passes.
+- The other coprocessors (`m68k_in.c`'s cpBcc, cpDBcc, cpGEN, cpScc and
+  cpTRAPcc, regenerated, 2026-12-17): on a 68020 or 68030 they only see
+  coprocessor IDs 2-7 (the MMU's 0 and the FPU's 1 have their own
+  handlers) and ran as nothing (cpTRAPcc skipped its words). No such
+  coprocessor answers the interface's bus cycle on these machines, so
+  the CPU takes line 1111 (the MC68030 manual), as now. A 68040's CINV
+  and CPUSH ($F4xx) are among them: FreeMiNT's CPU probe runs $F418
+  (CINVA) and takes line 1111 for "not a 68040", so on esp32ste's TT
+  it took its 68030 for a 68040, ran `movec tc` (illegal on a 68030)
+  and crashed into TOS's handler; FreeMiNT 1.18 boots there now.
+  `test/host_test.c`'s `test_line_f_coprocessors()` (the 68020 and
+  68030 builds) fails 14 checks on the old code; every `make run-*`
   passes.
 - MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
   static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's

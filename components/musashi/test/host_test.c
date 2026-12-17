@@ -445,6 +445,26 @@ static void test_line_f_move16(void)
 }
 
 #if defined(M68K_68020) || defined(M68K_68030)
+/* A coprocessor other than the MMU and the FPU takes line 1111: a
+ * 68040's CINVA ($F418, FreeMiNT's test for a 68040), CPUSHA ($F4F8),
+ * cpScc, cpDBcc, cpTRAPcc, cpBcc with IDs 2-7 (they ran as nothing until
+ * 2026-12-17: FreeMiNT on the TT took its 68030 for a 68040) */
+static void test_line_f_coprocessors(void)
+{
+    static const unsigned short ops[] = { 0xF418, 0xF4F8, 0xF440, 0xF648, 0xF87A, 0xFA80, 0xFCC0, 0xF500 };
+    for (unsigned int i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        const unsigned short code[] = { ops[i], 0x0000, 0x0000, 0x4E71 };
+        load(code, 4);
+        wr32(0x02C, 0x0B00);        /* line 1111 */
+        wr16(0x0B00, 0x4E72);       /* STOP #$2700 */
+        wr16(0x0B02, 0x2700);
+        m68k_execute(1000);
+        CHECK(reg(M68K_REG_PC) == 0xB04, "$%04x: PC %06x, expected the line 1111 handler", ops[i], reg(M68K_REG_PC));
+        CHECK(rd32(reg(M68K_REG_SP) + 2) == 0x1000, "$%04x: stacked PC %06x, expected the opcode's", ops[i],
+              rd32(reg(M68K_REG_SP) + 2));
+    }
+}
+
 /* Without m68k_set_fpu() an FPU instruction takes line 1111 (a 68030
  * alone: a Falcon's; it ran as an FPU's before 2026-12-17); with it, it runs */
 static void test_fpu_absent(void)
@@ -775,6 +795,7 @@ int main(void)
 #endif
     test_trace(1);
     test_line_f_move16();
+    test_line_f_coprocessors();
     test_fpu_absent();
     test_fpu_save_restore();
 #ifdef M68K_68030

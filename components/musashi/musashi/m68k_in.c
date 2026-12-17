@@ -4386,68 +4386,43 @@ M68KMAKE_OP(cmpm, 32, ., .)
 
 M68KMAKE_OP(cpbcc, 32, ., .)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
-	{
-		M68K_DO_LOG((M68K_LOG_FILEHANDLE "%s at %08x: called unimplemented instruction %04x (%s)\n",
-					 m68ki_cpu_names[CPU_TYPE], ADDRESS_68K(REG_PC - 2), REG_IR,
-					 m68k_disassemble_quick(ADDRESS_68K(REG_PC - 2))));
-		return;
-	}
+	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
 	m68ki_exception_1111();
 }
 
 
 M68KMAKE_OP(cpdbcc, 32, ., .)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
-	{
-		M68K_DO_LOG((M68K_LOG_FILEHANDLE "%s at %08x: called unimplemented instruction %04x (%s)\n",
-					 m68ki_cpu_names[CPU_TYPE], ADDRESS_68K(REG_PC - 2), REG_IR,
-					 m68k_disassemble_quick(ADDRESS_68K(REG_PC - 2))));
-		return;
-	}
+	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
 	m68ki_exception_1111();
 }
 
 
 M68KMAKE_OP(cpgen, 32, ., .)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
-	{
-		M68K_DO_LOG((M68K_LOG_FILEHANDLE "%s at %08x: called unimplemented instruction %04x (%s)\n",
-					 m68ki_cpu_names[CPU_TYPE], ADDRESS_68K(REG_PC - 2), REG_IR,
-					 m68k_disassemble_quick(ADDRESS_68K(REG_PC - 2))));
-		return;
-	}
+	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
 	m68ki_exception_1111();
 }
 
 
 M68KMAKE_OP(cpscc, 32, ., .)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
-	{
-		M68K_DO_LOG((M68K_LOG_FILEHANDLE "%s at %08x: called unimplemented instruction %04x (%s)\n",
-					 m68ki_cpu_names[CPU_TYPE], ADDRESS_68K(REG_PC - 2), REG_IR,
-					 m68k_disassemble_quick(ADDRESS_68K(REG_PC - 2))));
-		return;
-	}
+	/* a coprocessor other than the MMU (0) or the FPU (1): none answers its
+	   interface's bus cycle, so line 1111 (the 68030's manual); it ran as
+	   nothing, and a 68040's CINV/CPUSH ($F4xx) passed for one on a 68030 */
 	m68ki_exception_1111();
 }
 
 
 M68KMAKE_OP(cptrapcc, 32, ., .)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
-	{
-		M68K_DO_LOG((M68K_LOG_FILEHANDLE "%s at %08x: called unimplemented instruction %04x (%s)\n",
-					 m68ki_cpu_names[CPU_TYPE], ADDRESS_68K(REG_PC - 2), REG_IR,
-					 m68k_disassemble_quick(ADDRESS_68K(REG_PC - 2))));
-        // JFF: unsupported, but at least if the trap doesn't occur, app should still work, so at least PC increase is correct
-        REG_PC += 4;  
-		return;
-	}
-	m68ki_exception_1111();
+	m68ki_exception_1111();         /* (as cpgen) */
 }
 
 
