@@ -1171,7 +1171,9 @@ done:
 	else
 		SET_CYCLES(0);
 
-	/* return how many clocks we used */
+	/* return how many clocks we used (esp32emu: the FPU's clock goes on
+	 * with them, m68kfpu.c) */
+	fpu_clock_base += m68ki_initial_cycles - GET_CYCLES();
 	return m68ki_initial_cycles - GET_CYCLES();
 }
 
@@ -1381,6 +1383,7 @@ void m68k_pulse_reset(void)
 {
 	/* Disable the PMMU on reset */
 	pmmu_reset();
+	fpu_busy_until = 0;     /* (esp32emu: the FPU idle, m68kfpu.c) */
 
 	/* Clear all stop levels and eat up all remaining cycles */
 	CPU_STOPPED = 0;

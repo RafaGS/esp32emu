@@ -1207,6 +1207,108 @@ static inline int is_inf(floatx80 reg) {
 	return 0;
 }
 
+/* ---- A 68881's and a 68882's own times (esp32emu, 2026-12-17) ----
+ *
+ * Musashi charged its FPU instructions a 68040's few clocks (FADD 9, FMUL
+ * 11, FDIV 43, every transcendental 400) whatever the FPU; a 68881/68882
+ * beside a 68020/030 is several times slower (the Atari TT's 68882 ran
+ * GEMBench's Float Math 2.6 times as fast as a real one). The times are
+ * the MC68881/MC68882 User's Manual's (tables 8-2, 8-3 and 8-6 to 8-8,
+ * cache case, the FPU on the CPU's clock), as WinUAE's fpp.cpp has them
+ * (2026): an instruction holds the CPU for `cpu` clocks, of which a
+ * 68882's first `head` may overlap the previous FPU instruction's tail;
+ * the FPU then works on for `tail` clocks while integer instructions go
+ * on, and the next FPU instruction waits for it. The 68881 has no head
+ * (its tail as the 68882's: the manual gives it only relative to a table
+ * it doesn't name). Back to back that is FADD 39 clocks a loop pass with
+ * its DBRA on a 68882 (56 less the 17 of overlap), 51 on a 68881. Bus
+ * cycles count in `cpu` there, so a memory operand's waits a machine
+ * adds come on top. The 68040's times as they were.
+ */
+#define FPU_6888X()     (!CPU_TYPE_IS_040_PLUS(CPU_TYPE))   /* a 68881/68882 beside the CPU */
+#define FPU_CYCLES(n)   do { if (!FPU_6888X()) USE_CYCLES(n); } while (0)   /* (the 68040's) */
+
+static sint64 fpu_clock_base;       /* the CPU clocks of the slices before this one */
+static sint64 fpu_busy_until;       /* when the FPU's last operation ends, in those clocks */
+
+/* FPn,FPn: the 68881's total, the 68882's tail; dyadic */
+static const struct { sint16 total881, tail882; uint8 dyadic; } fpu_op_times[0x3b] = {
+	[0x00] = { 33, 0, 0 },   [0x01] = { 55, 37, 0 },  [0x02] = { 687, 669, 0 }, [0x03] = { 55, 37, 0 },
+	[0x04] = { 107, 89, 0 }, [0x06] = { 571, 553, 0 }, [0x08] = { 545, 527, 0 }, [0x09] = { 661, 643, 0 },
+	[0x0a] = { 403, 385, 0 }, [0x0c] = { 581, 563, 0 }, [0x0d] = { 693, 675, 0 }, [0x0e] = { 391, 373, 0 },
+	[0x0f] = { 473, 455, 0 }, [0x10] = { 497, 479, 0 }, [0x11] = { 567, 549, 0 }, [0x12] = { 567, 549, 0 },
+	[0x14] = { 525, 507, 0 }, [0x15] = { 581, 563, 0 }, [0x16] = { 581, 563, 0 }, [0x18] = { 35, 17, 0 },
+	[0x19] = { 607, 589, 0 }, [0x1a] = { 35, 17, 0 },  [0x1c] = { 625, 607, 0 }, [0x1d] = { 391, 373, 0 },
+	[0x1e] = { 45, 27, 0 },  [0x1f] = { 31, 13, 0 },  [0x20] = { 103, 87, 1 }, [0x21] = { 70, 54, 1 },
+	[0x22] = { 51, 35, 1 },  [0x23] = { 71, 55, 1 },  [0x24] = { 69, 53, 1 },  [0x25] = { 100, 84, 1 },
+	[0x26] = { 41, 25, 1 },  [0x27] = { 59, 43, 1 },  [0x28] = { 51, 35, 1 },
+	[0x30] = { 451, 433, 0 }, [0x31] = { 451, 433, 0 }, [0x32] = { 451, 433, 0 }, [0x33] = { 451, 433, 0 },
+	[0x34] = { 451, 433, 0 }, [0x35] = { 451, 433, 0 }, [0x36] = { 451, 433, 0 }, [0x37] = { 451, 433, 0 },
+	[0x38] = { 33, 17, 1 },  [0x3a] = { 33, 15, 0 },
+};
+/* A source specifier's format (0 FPn, 1 integer, 2 single, 3 double, 4
+ * extended, 5 packed), and by format: the 68882's CPU time and head, the
+ * tail added (monadic, dyadic), the 68881's total added; FMOVE <ea>,FPn's
+ * own; FMOVE FPn,<ea>'s */
+static const uint8 fpu_format[8] = { 1, 2, 4, 5, 1, 3, 1, 5 };
+static const sint16 fpu_cpu882[6] = { 21, 40, 31, 37, 43, 82 };
+static const sint16 fpu_head882[6] = { 17, 21, 30, 36, 42, 13 };
+static const sint16 fpu_tail882_monadic[6] = { 0, 11, 3, 3, 3, 794 };
+static const sint16 fpu_tail882_dyadic[6] = { 0, 19, 3, 3, 3, 792 };
+static const sint16 fpu_total881[6] = { 0, 27, 19, 25, 23, 837 };
+static const sint16 fpu_fmove_cpu882[6] = { 21, 40, 34, 40, 46, 82 };
+static const sint16 fpu_fmove_head882[6] = { 21, 21, 34, 40, 46, 13 };
+static const sint16 fpu_fmove_tail882[6] = { 0, 8, 0, 0, 0, 809 };
+static const sint16 fpu_fmove_total881[6] = { 33, 60, 52, 58, 56, 870 };
+static const sint16 fpu_fmove_out881[6] = { 0, 100, 80, 86, 72, 2002 };
+static const sint16 fpu_fmove_out882[6] = { 0, 110, 38, 44, 50, 2006 };
+
+/* Wait for the FPU (less a 68882's head), then hold the CPU for cpu clocks;
+ * the FPU busy tail clocks after (a wait past 4096 clocks: a stale clock,
+ * after a reset, none) */
+static void fpu_time(int cpu, int head, int tail)
+{
+	sint64 now = fpu_clock_base + m68k_cycles_run();
+	sint64 start = fpu_busy_until - head;
+	if (start < now || start - now > 4096)
+		start = now;
+	USE_CYCLES((int)(start - now) + cpu);
+	fpu_busy_until = start + cpu + tail;
+}
+
+/* An arithmetic instruction (opclass 0 or 2), its opmode without the 68040's
+ * rounding bits */
+static void fpu_time_arithmetic(uint16 w2, int opmode)
+{
+	int rm = (w2 >> 14) & 1;
+	int fmt = rm ? fpu_format[(w2 >> 10) & 7] : 0;
+	int cpu, head, tail;
+	if (opmode >= 0x3b || fpu_op_times[opmode].total881 == 0)
+		return;
+	if (opmode == 0x00)
+	{
+		tail = fpu_fmove_tail882[fmt];
+		cpu = fpu_fmove_cpu882[fmt];
+		head = fpu_fmove_head882[fmt];
+		if (m68ki_cpu.has_fpu != 2)
+			cpu = fpu_fmove_total881[fmt] - tail;
+	}
+	else
+	{
+		tail = fpu_op_times[opmode].tail882 + (fpu_op_times[opmode].dyadic ? fpu_tail882_dyadic : fpu_tail882_monadic)[fmt];
+		cpu = fpu_cpu882[fmt];
+		head = fpu_head882[fmt];
+		if (m68ki_cpu.has_fpu != 2)
+			cpu = fpu_op_times[opmode].total881 + fpu_total881[fmt] +
+			      (fpu_op_times[opmode].dyadic && fmt >= 1 && fmt <= 4 ? 2 : 0) - tail;
+	}
+	if (m68ki_cpu.has_fpu != 2)
+		head = 0;
+	if (rm && (REG_IR & 0x38) == 0)
+		cpu -= 5;                   /* (a data register's integer) */
+	fpu_time(cpu, head, tail);
+}
+
 static void fpgen_rm_reg(uint16 w2)
 {
 	int ea = REG_IR & 0x3f;
@@ -1384,7 +1486,14 @@ static void fpgen_rm_reg(uint16 w2)
 				// handle it right here, the usual opmode bits aren't valid in the FMOVECR case
 				REG_FP[dst] = source;
 	     		SET_CONDITION_CODES(REG_FP[dst]); // JFF when destination is a register, we HAVE to update FPCR
-				USE_CYCLES(4);
+				FPU_CYCLES(4);
+				if (FPU_6888X())
+				{
+					if (m68ki_cpu.has_fpu == 2)
+						fpu_time(32, 10, 0);
+					else
+						fpu_time(29, 0, 0);
+				}
 				return;
 			}
 			default:	fatalerror("fmove_rm_reg: invalid source specifier %x at %08X\n", src, REG_PC-4);
@@ -1412,7 +1521,7 @@ static void fpgen_rm_reg(uint16 w2)
 		{
 			REG_FP[dst] = source;
 		    SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
-			USE_CYCLES(4);
+			FPU_CYCLES(4);
 			break;
 		}
 		case 0x01:		// Fsint
@@ -1435,7 +1544,7 @@ static void fpgen_rm_reg(uint16 w2)
 		{
 			REG_FP[dst] = floatx80_sqrt(source);
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(109);
+			FPU_CYCLES(109);
 			break;
 		}
 		case 0x18:		// FABS
@@ -1443,7 +1552,7 @@ static void fpgen_rm_reg(uint16 w2)
 			REG_FP[dst] = source;
 			REG_FP[dst].high &= 0x7fff;
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(3);
+			FPU_CYCLES(3);
 			break;
 		}
 		case 0x1a:		// FNEG
@@ -1451,18 +1560,18 @@ static void fpgen_rm_reg(uint16 w2)
 			REG_FP[dst] = source;
 			REG_FP[dst].high ^= 0x8000;
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(3);
+			FPU_CYCLES(3);
 			break;
 		}
 		case 0xe:		// SIN
 			REG_FP[dst] = double_to_fx80(sin(fx80_to_double(source)));
 	    	SET_CONDITION_CODES(REG_FP[dst]); // JFF
-			USE_CYCLES(400);
+			FPU_CYCLES(400);
 			break;
 		case 0x1d:		// COS
 			REG_FP[dst] = double_to_fx80(cos(fx80_to_double(source)));
 	    	SET_CONDITION_CODES(REG_FP[dst]); // JFF
-			USE_CYCLES(400);
+			FPU_CYCLES(400);
 			break;
 		case 0x30:		// SINCOS
 		case 0x31:		// SINCOS
@@ -1477,7 +1586,7 @@ static void fpgen_rm_reg(uint16 w2)
 			REG_FP[dst] = double_to_fx80(sin(ds));
 			REG_FP[opmode&7] = double_to_fx80(cos(ds));
 	    	SET_CONDITION_CODES(REG_FP[dst]); // JFF
-			USE_CYCLES(400);
+			FPU_CYCLES(400);
 			break;
 		}
 		case 0x02: case 0x06: case 0x08: case 0x09: case 0x0a: case 0x0c:
@@ -1485,7 +1594,7 @@ static void fpgen_rm_reg(uint16 w2)
 		case 0x15: case 0x16: case 0x19: case 0x1c:
 			REG_FP[dst] = double_to_fx80(fpu_transcendental(opmode, fx80_to_double(source)));
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(400);
+			FPU_CYCLES(400);
 			break;
 		case 0x1f:		// FGETMAN: the mantissa, exponent 0 (1 <= |x| < 2)
 		{
@@ -1493,7 +1602,7 @@ static void fpgen_rm_reg(uint16 w2)
 			if ((source.high & 0x7fff) != 0x7fff && source.low != 0)
 				REG_FP[dst].high = (source.high & 0x8000) | 0x3fff;
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(6);
+			FPU_CYCLES(6);
 			break;
 		}
 		case 0x26:		// FSCALE: dst * 2^int(source)
@@ -1509,7 +1618,7 @@ static void fpgen_rm_reg(uint16 w2)
 					REG_FP[dst].high = (REG_FP[dst].high & 0x8000) | e;
 			}
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(41);
+			FPU_CYCLES(41);
 			break;
 		}
 		case 0x1e:		// FGETEXP
@@ -1519,63 +1628,63 @@ static void fpgen_rm_reg(uint16 w2)
 			temp -= 0x3fff;	// take off the bias
 			REG_FP[dst] = double_to_fx80((double)temp);
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(6);
+			FPU_CYCLES(6);
 			break;
 		}
 		case 0x20:		// FDIV
 		{
 			REG_FP[dst] = floatx80_div(REG_FP[dst], source);
 		    SET_CONDITION_CODES(REG_FP[dst]); // JFF
-			USE_CYCLES(43);
+			FPU_CYCLES(43);
 			break;
 		}
 		case 0x21:		// FMOD
 		{
 			REG_FP[dst] = floatx80_rem(REG_FP[dst], source);
 		    	SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(43);
+			FPU_CYCLES(43);
 			break;
 		}
 		case 0x24:		// FSGLDIV
 		{
 			REG_FP[dst] = double_to_fx80((float)fx80_to_double(floatx80_div(REG_FP[dst], source)));
 		    	SET_CONDITION_CODES(REG_FP[dst]); // JFF
-			USE_CYCLES(43);
+			FPU_CYCLES(43);
 			break;
 		}
 		case 0x22:		// FADD
 		{
 			REG_FP[dst] = floatx80_add(REG_FP[dst], source);
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(9);
+			FPU_CYCLES(9);
 			break;
 		}
 		case 0x23:		// FMUL
 		{
 			REG_FP[dst] = floatx80_mul(REG_FP[dst], source);
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(11);
+			FPU_CYCLES(11);
 			break;
 		}
 		case 0x27:		// FSGLMUL
 		{
 			REG_FP[dst] = double_to_fx80((float)fx80_to_double(floatx80_mul(REG_FP[dst], source)));
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(11);
+			FPU_CYCLES(11);
 			break;
 		}
 		case 0x25:		// FREM
 		{
 			REG_FP[dst] = floatx80_rem(REG_FP[dst], source);
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(43);	// guess
+			FPU_CYCLES(43);	// guess
 			break;
 		}
 		case 0x28:		// FSUB
 		{
 			REG_FP[dst] = floatx80_sub(REG_FP[dst], source);
 			SET_CONDITION_CODES(REG_FP[dst]);
-			USE_CYCLES(9);
+			FPU_CYCLES(9);
 			break;
 		}
 		case 0x38:		// FCMP
@@ -1605,7 +1714,7 @@ static void fpgen_rm_reg(uint16 w2)
 			res = floatx80_sub(REG_FP[dst], source);
 			SET_CONDITION_CODES(res);
 			}
-			USE_CYCLES(7);
+			FPU_CYCLES(7);
 			break;
 		}
 		case 0x3a:		// FTST
@@ -1613,7 +1722,7 @@ static void fpgen_rm_reg(uint16 w2)
 			floatx80 res;
 			res = source;
 			SET_CONDITION_CODES(res);
-			USE_CYCLES(7);
+			FPU_CYCLES(7);
 			break;
 		}
 
@@ -1628,7 +1737,8 @@ static void fpgen_rm_reg(uint16 w2)
 		// round to double
 		REG_FP[dst] = double_to_fx80(fx80_to_double(REG_FP[dst]));
 	}
-
+	if (FPU_6888X())
+		fpu_time_arithmetic(w2, opmode);
 }
 
 static void fmove_reg_mem(uint16 w2)
@@ -1693,7 +1803,19 @@ static void fmove_reg_mem(uint16 w2)
 		}
 	}
 
-	USE_CYCLES(12);
+	if (FPU_6888X())
+	{
+		/* (it needs the last instruction's result: no head) */
+		int fmt = fpu_format[dst];
+		int cpu = (m68ki_cpu.has_fpu == 2 ? fpu_fmove_out882 : fpu_fmove_out881)[fmt];
+		if (dst == 7)
+			cpu += 14;              /* (packed, a dynamic k-factor) */
+		if ((ea & 0x38) == 0)
+			cpu -= 2;               /* (to a data register) */
+		fpu_time(cpu, 0, 0);
+	}
+	else
+		USE_CYCLES(12);
 }
 
 static void fmove_fpcr(uint16 w2)
@@ -1720,7 +1842,19 @@ static void fmove_fpcr(uint16 w2)
 		if (reg & 1) REG_FPIAR = READ_EA_32(ea);
 	}
 
-	USE_CYCLES(10);
+	if (FPU_6888X())
+	{
+		int n = ((reg >> 2) & 1) + ((reg >> 1) & 1) + (reg & 1), cpu;
+		if ((ea & 0x30) == 0)
+			cpu = dir ? 31 : 28;    /* (Dn or An) */
+		else if (ea == 0x3c)
+			cpu = n > 1 ? 25 + 6 * n : 30;
+		else
+			cpu = n > 1 ? 27 + 6 * n : 33;
+		fpu_time(cpu + (m68ki_cpu.has_fpu == 2 ? 2 : 0), 6, 0);
+	}
+	else
+		USE_CYCLES(10);
 }
 
 static void fmovem(uint16 w2)
@@ -1730,6 +1864,17 @@ static void fmovem(uint16 w2)
 	int dir = (w2 >> 13) & 0x1;
 	int mode = (w2 >> 11) & 0x3;
 	int reglist = w2 & 0xff;
+
+	if (FPU_6888X())
+	{
+		int list = (mode & 1) ? (REG_D[(w2 >> 4) & 7] & 0xff) : reglist, n = 0, cpu;
+		for (i = 0; i < 8; i++)
+			n += (list >> i) & 1;
+		cpu = dir ? 37 + 25 * n : 35 + 31 * n;
+		if (mode & 1)
+			cpu += 14;              /* (a dynamic list) */
+		fpu_time(cpu + (m68ki_cpu.has_fpu == 2 ? 2 : 0), 6, 0);
+	}
 
 	if (dir)	// From FP regs to mem
 	{
@@ -1746,7 +1891,7 @@ static void fmovem(uint16 w2)
 			  if (reglist & (1 << i))
 			    {
 			      WRITE_EA_FPE(imode,reg, REG_FP[7-i],di_mode_ea);
-			      USE_CYCLES(2);
+			      FPU_CYCLES(2);
 			      if (di_mode)
 				{
 				  di_mode_ea += 12;
@@ -1770,7 +1915,7 @@ static void fmovem(uint16 w2)
 					if (reglist & (1 << i))
 					{
 		 			    WRITE_EA_FPE(imode,reg, REG_FP[i],di_mode_ea);
-						USE_CYCLES(2);
+						FPU_CYCLES(2);
 					    if (di_mode)
 						{
 						  di_mode_ea += 12;
@@ -1798,7 +1943,7 @@ static void fmovem(uint16 w2)
 					if (reglist & (1 << i))
 					{
 		   			   	REG_FP[7-i] = READ_EA_FPE(imode,reg,di_mode_ea);
-						USE_CYCLES(2);
+						FPU_CYCLES(2);
 					    if (di_mode)
 						{
 						  di_mode_ea += 12;
@@ -1846,7 +1991,10 @@ static void fscc(void)
       fatalerror("040fpu0: fscc: mode %d not implemented at %08X\n", mode, REG_PC-4);
     }
     }
-  USE_CYCLES(7);  // JFF unsure of the number of cycles!!
+  if (FPU_6888X())
+    fpu_time(mode ? 22 : 18, 6, 0);   /* (its condition waits for the last result) */
+  else
+    USE_CYCLES(7);  // JFF unsure of the number of cycles!!
 }
 static void fbcc16(void)
 {
@@ -1860,6 +2008,16 @@ static void fbcc16(void)
 	{
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		m68ki_branch_16(offset-2);
+		if (FPU_6888X())
+		{
+			fpu_time(20, 6, 0);
+			return;
+		}
+	}
+	else if (FPU_6888X())
+	{
+		fpu_time(18, 6, 0);
+		return;
 	}
 
 	USE_CYCLES(7);
@@ -1877,6 +2035,16 @@ static void fbcc32(void)
 	{
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		m68ki_branch_32(offset-4);
+		if (FPU_6888X())
+		{
+			fpu_time(20, 6, 0);
+			return;
+		}
+	}
+	else if (FPU_6888X())
+	{
+		fpu_time(18, 6, 0);
+		return;
 	}
 
 	USE_CYCLES(7);
@@ -2027,6 +2195,15 @@ void m68040_fpu_op1(void)
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
 	uint32 addr, temp;
+
+	/* (the 68881/68882's: FSAVE 16 clocks, FRESTORE 21, an IDLE frame's 84
+	 * more on a 68882, 36 on a 68881; a restore taken as an IDLE frame's) */
+	if (FPU_6888X() && m68ki_cpu.has_fpu)
+	{
+		int restore = (REG_IR >> 6) & 1;
+		int idle = restore || !m68ki_cpu.fpu_just_reset;
+		fpu_time((restore ? 21 : 16) + (idle ? (m68ki_cpu.has_fpu == 2 ? 84 : 36) : 0), 0, 0);
+	}
 
 	switch ((REG_IR >> 6) & 0x3)
 	{

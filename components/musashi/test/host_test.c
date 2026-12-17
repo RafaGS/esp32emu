@@ -237,6 +237,41 @@ static void test_movem_pd_writes(int cpu030)
     }
 }
 
+#if defined(M68K_68020) || defined(M68K_68030)
+/* The 68881's and 68882's times: 100 passes of FADD.X FP0,FP1 and DBRA
+ * (the manual's FADD, 56 clocks on a 68882 less 17 overlapping the one
+ * before: 39 a pass with the DBRA; 51 on a 68881); an FDIV and then
+ * integer instructions as long as the FDIV alone (they overlap its tail) */
+static int fpu_loop_cycles(int fpu, int integer_after)
+{
+    unsigned short code[64];
+    int n = 0;
+    code[n++] = 0x7E63;                                 /* moveq #99,d7 */
+    if (integer_after) {
+        code[n++] = 0xF200; code[n++] = 0x00A0;         /* fdiv.x fp0,fp1 */
+        for (int i = 0; i < integer_after; i++)
+            code[n++] = 0x5280;                         /* addq.l #1,d0 */
+    } else {
+        code[n++] = 0xF200; code[n++] = 0x00A2;         /* fadd.x fp0,fp1 */
+        code[n++] = 0x51CF; code[n++] = 0xFFFA;         /* dbra d7,fadd */
+    }
+    code[n++] = 0x33FC; code[n++] = 0x0000; code[n++] = 0x00F0; code[n++] = 0x0000;
+    load(code, n);
+    m68k_set_fpu(fpu);
+    return m68k_execute(100000);
+}
+
+static void test_fpu_timing(void)
+{
+    int c882 = fpu_loop_cycles(2, 0), c881 = fpu_loop_cycles(1, 0);
+    CHECK(c882 >= 3880 && c882 <= 3920, "100 x fadd + dbra on a 68882: %d clocks, expected ~3900", c882);
+    CHECK(c881 >= 5080 && c881 <= 5120, "100 x fadd + dbra on a 68881: %d clocks, expected ~5100", c881);
+    int fdiv1 = fpu_loop_cycles(2, 1), fdiv10 = fpu_loop_cycles(2, 10);
+    CHECK(fdiv10 - fdiv1 < 9 * 4, "fdiv then 10 addq: %d clocks against %d with 1: its tail should overlap them",
+          fdiv10, fdiv1);
+}
+#endif
+
 static void test_bus_error(void)
 {
     const unsigned short code[] = { 0x3039, 0x00FF, 0x8000, 0x4E71 };  /* MOVE.W $FF8000.L,D0 */
@@ -724,6 +759,7 @@ int main(void)
 #else
     test_movem_pd_writes(0);
 #endif
+    test_fpu_timing();
 #ifdef M68K_FETCH_CALLBACKS
     test_fetch_reads();
 #endif

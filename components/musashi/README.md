@@ -79,6 +79,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 28. `0028` a 68882's FSAVE frames (`m68k_set_fpu(2)`).
 29. `0029` program-space reads through `m68k_fetch_memory_*()` (`M68K_FETCH_CALLBACKS`).
 30. `0030` MOVEM.L to -(An) a long at a time on the 68030 and up.
+31. `0031` a 68881's and a 68882's own instruction times.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -91,6 +92,25 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 
 ### What the patches change, by topic
 
+- A 68881's and a 68882's times (`m68kfpu.c`, `m68kcpu.c`, 2026-12-17):
+  the FPU instructions were charged a 68040's few clocks (FADD 9, FMUL
+  11, FDIV 43, every transcendental 400) beside any CPU; a 68881/68882
+  is several times slower, and the Atari TT ran GEMBench's Float Math
+  2.6 times as fast as a real one. Now the MC68881/MC68882 User's
+  Manual's (tables 8-2, 8-3 and 8-6 to 8-8, cache case, the FPU on the
+  CPU's clock, as WinUAE's fpp.cpp has them): an instruction holds the
+  CPU for its part, a 68882's head overlapping the last one's tail, the
+  tail running on beside integer instructions, the next FPU instruction
+  waiting for it (`fpu_time()`, a clock the slices' used cycles carry
+  on, `m68k_execute()`; idle after a reset). The arithmetic by operation
+  and source format, FMOVECR, FMOVE out, FMOVE/FMOVEM of the control and
+  data registers, FBcc, FScc, FSAVE and FRESTORE. The 68040's as they
+  were. `test_fpu_timing()` (the 68020's and 68030's builds): 100 passes
+  of FADD and DBRA 3902 clocks with a 68882 (39 a pass, as WinUAE
+  measures and the manual says) and 5100 with a 68881, an FDIV's tail
+  overlapping the integer instructions after it (a missing head planted:
+  5585, the check fails). The Mac II's 68881 runs at the manual's speed
+  too now.
 - Program-space reads through their own callbacks (`m68kcpu.h`,
   `m68k.h`, `m68kconf.h`, 2026-12-17; `-DM68K_FETCH_CALLBACKS`, Musashi's
   `M68K_FETCH_READS`): every read with function code 2 or 6 (opcodes,
