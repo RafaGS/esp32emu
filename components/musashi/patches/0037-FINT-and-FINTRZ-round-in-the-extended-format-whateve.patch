@@ -1,0 +1,51 @@
+From f88bdfead944e5f5845d9426c1ba8283d408e262 Mon Sep 17 00:00:00 2001
+From: Robert Lucencic <robert.lucencic@gmail.com>
+Date: Thu, 17 Dec 2026 19:57:32 +0100
+Subject: [PATCH] FINT and FINTRZ round in the extended format, whatever the
+ size
+
+Both went through a 32-bit integer, so a value past a long saturated:
+FINT of 2e12 gave 2147483647 (the Mac II's Calculator, whose SANE
+converts its numbers to decimal with FINT, showed .02147483647 for
+every result), and -0.4 came back as +0. Now both use softfloat's
+floatx80_round_to_int(), FINT by FPCR's rounding mode, FINTRZ towards
+zero; infinities and big values are already integers, NaNs propagate.
+---
+ m68kfpu.c | 17 ++++++++---------
+ 1 file changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/m68kfpu.c b/m68kfpu.c
+index 88d243d..16c10bd 100644
+--- a/m68kfpu.c
++++ b/m68kfpu.c
+@@ -982,19 +982,18 @@ static void fpgen_rm_reg(uint16 w2)
+ 			FPU_CYCLES(4);
+ 			break;
+ 		}
+-		case 0x01:		// Fsint
++		case 0x01:		// FINT: an integer in the extended format, by FPCR's rounding mode
+ 		{
+-			sint32 temp;
+-			temp = floatx80_to_int32(source);
+-			REG_FP[dst] = int32_to_floatx80(temp);
+-	  		SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
++			REG_FP[dst] = floatx80_round_to_int(source);
++			SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
+ 			break;
+ 		}
+-		case 0x03:		// FsintRZ
++		case 0x03:		// FINTRZ: the same towards zero
+ 		{
+-			sint32 temp;
+-			temp = floatx80_to_int32_round_to_zero(source);
+-			REG_FP[dst] = int32_to_floatx80(temp);
++			int8 mode = float_rounding_mode;
++			float_rounding_mode = float_round_to_zero;
++			REG_FP[dst] = floatx80_round_to_int(source);
++			float_rounding_mode = mode;
+ 			SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
+ 			break;
+ 		}
+-- 
+2.54.0 (Apple Git-157)
+
