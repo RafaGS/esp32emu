@@ -982,19 +982,18 @@ static void fpgen_rm_reg(uint16 w2)
 			FPU_CYCLES(4);
 			break;
 		}
-		case 0x01:		// Fsint
+		case 0x01:		// FINT: an integer in the extended format, by FPCR's rounding mode
 		{
-			sint32 temp;
-			temp = floatx80_to_int32(source);
-			REG_FP[dst] = int32_to_floatx80(temp);
-	  		SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
+			REG_FP[dst] = floatx80_round_to_int(source);
+			SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
 			break;
 		}
-		case 0x03:		// FsintRZ
+		case 0x03:		// FINTRZ: the same towards zero
 		{
-			sint32 temp;
-			temp = floatx80_to_int32_round_to_zero(source);
-			REG_FP[dst] = int32_to_floatx80(temp);
+			int8 mode = float_rounding_mode;
+			float_rounding_mode = float_round_to_zero;
+			REG_FP[dst] = floatx80_round_to_int(source);
+			float_rounding_mode = mode;
 			SET_CONDITION_CODES(REG_FP[dst]);  // JFF needs update condition codes
 			break;
 		}

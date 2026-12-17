@@ -434,6 +434,67 @@ static void test_fpu_save_restore(void)
 /* The FPU's operands in every addressing mode the 68881/68882 take (each
  * read and write helper had its own few: FMOVE.X FPn,(d8,An,Xn) wrote
  * nothing, InShape's IS_SHADE on the TT) */
+/* FINT and FINTRZ round in the extended format, whatever the size: they
+   went through a long, so 2e12 came back as 2147483647 (the Mac II's
+   Calculator showed .02147483647 for every result) and -0.4 as +0 */
+static void test_fint(void)
+{
+    static const struct {
+        double in;
+        int rz, fpcr;
+        double out;
+    } t[] = {
+        { 2e12, 0, 0, 2e12 },
+        { 2.5, 0, 0, 2.0 },                         /* to nearest, even */
+        { -2.5, 0, 0, -2.0 },
+        { -2.7, 1, 0, -2.0 },                       /* FINTRZ */
+        { 3000000000000000.5, 1, 0, 3e15 },
+        { 1e300, 0, 0, 1e300 },
+        { -0.4, 0, 0, -0.0 },                       /* the sign kept */
+        { 2.5, 0, 0x20, 2.0 },                      /* FPCR: towards minus infinity */
+        { -2.5, 0, 0x20, -3.0 },
+        { 2.5, 0, 0x30, 3.0 },                      /* towards plus infinity */
+        { -2.7, 1, 0x30, -2.0 },                    /* FINTRZ whatever the mode */
+    };
+    enum { N = sizeof(t) / sizeof(t[0]) };
+    m68k_set_fpu(2);
+    unsigned short code[200];
+    int n = 0, fpcr = 0;
+    for (int i = 0; i < N; i++) {
+        if (t[i].fpcr != fpcr) {
+            fpcr = t[i].fpcr;
+            code[n++] = 0xF23C; code[n++] = 0x9000; code[n++] = 0; code[n++] = (unsigned short)fpcr; /* fmove.l #,fpcr */
+        }
+        code[n++] = 0xF238; code[n++] = 0x5400; code[n++] = (unsigned short)(0x2000 + 8 * i);  /* fmove.d (in).w,fp0 */
+        code[n++] = 0xF200; code[n++] = t[i].rz ? 0x0083 : 0x0081;                             /* fint(rz) fp0,fp1 */
+        code[n++] = 0xF238; code[n++] = 0x7480; code[n++] = (unsigned short)(0x2100 + 8 * i);  /* fmove.d fp1,(out).w */
+    }
+    code[n++] = 0xF23C; code[n++] = 0x9000; code[n++] = 0; code[n++] = 0;
+    code[n++] = 0x7E2A;                                           /* moveq #42,d7 */
+    code[n++] = 0x4E72; code[n++] = 0x2700;                       /* stop #$2700 */
+    load(code, n);
+    wr32(0x02C, 0x0B00);                            /* line 1111: stop there */
+    wr16(0x0B00, 0x4E72);
+    wr16(0x0B02, 0x2700);
+    for (int i = 0; i < N; i++) {
+        unsigned long long b;
+        memcpy(&b, &t[i].in, 8);
+        wr32(0x2000 + 8 * i, (unsigned int)(b >> 32));
+        wr32(0x2004 + 8 * i, (unsigned int)b);
+    }
+    m68k_execute(20000);
+    CHECK(reg(M68K_REG_D7) == 42, "the FINT program didn't run to its end (PC %x)", reg(M68K_REG_PC));
+    for (int i = 0; i < N; i++) {
+        unsigned long long want, got = (unsigned long long)rd32(0x2100 + 8 * i) << 32 | rd32(0x2104 + 8 * i);
+        double g;
+        memcpy(&want, &t[i].out, 8);
+        memcpy(&g, &got, 8);
+        CHECK(got == want, "%s of %.17g (FPCR %02x): %.17g, expected %.17g", t[i].rz ? "FINTRZ" : "FINT", t[i].in,
+              t[i].fpcr, g, t[i].out);
+    }
+    m68k_set_fpu(1);
+}
+
 static void test_fpu_operand_modes(void)
 {
     m68k_set_fpu(2);
@@ -969,6 +1030,7 @@ int main(void)
     test_fpu_save_restore();
     test_fmovem();
     test_fpu_operand_modes();
+    test_fint();
 #ifdef M68K_68030
     test_movem_pd_writes(1);
 #else

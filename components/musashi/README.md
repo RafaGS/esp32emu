@@ -85,6 +85,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 34. `0034` a 68030's CACR keeps its own bits (0-4, 8-13).
 35. `0035` FMOVEM: the address worked out once, the registers in their own order.
 36. `0036` the FPU's operands take every addressing mode the 68881/68882 do.
+37. `0037` FINT and FINTRZ round in the extended format, whatever the size.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -244,6 +245,17 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   builds) fails 12 checks on the old code; every `make run-*` passes; the
   TT's 22-program survey, FPU-Check, Plasma 882 and System 7.5.5 on the
   Mac II and LC III (their host builds) give the same pictures as before.
+- FINT and FINTRZ (`m68kfpu.c`, 2026-12-17): both went through a 32-bit
+  integer, so a value past a long saturated: FINT of 2e12 gave 2147483647,
+  and the Mac II's Calculator (System 7.5.5, the 68881; its SANE turns a
+  number into decimal digits with FINT of the number times 10^n) showed
+  ".02147483647" for every result; -0.4 came back as +0. Now both use
+  softfloat's `floatx80_round_to_int()`, FINT by FPCR's rounding mode,
+  FINTRZ towards zero. `test_fint()` (the 68020 and 68030 builds) fails 4
+  of its 11 checks on the old code; every `make run-*` passes; the Mac
+  II's and LC III's Calculators give 4 for 2+2 and 3.1415929204 for
+  355/113, and the TT's survey and the Falcon's FPU programs the same
+  pictures as before.
 - MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
   static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's
   handlers, each later CPU's own checking the CPU type itself, and MOVE16
