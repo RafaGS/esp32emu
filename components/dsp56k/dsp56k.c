@@ -404,10 +404,8 @@ void dsp56k_set_acc(dsp56k_t *d, int which, int64_t v56)
     acc_set(d, which, (int64_t)((uint64_t)v56 << 8));
 }
 
-/* The scaling mode's bit positions (in s): E's portion from bit e up, U
- * compares bits u+1 and u, the 24-bit word read starts at bit w [3.5, 3.6] */
-static inline int e_bit(const dsp56k_t *d) { return d->scale == 1 ? 56 : d->scale == 2 ? 54 : 55; }
-static inline int u_bit(const dsp56k_t *d) { return d->scale == 1 ? 55 : d->scale == 2 ? 53 : 54; }
+/* The scaling mode's bit positions (in s): the 24-bit word read starts at
+ * bit w [3.5, 3.6] (E's and U's: e_bit32() below) */
 static inline int w_bit(const dsp56k_t *d) { return d->scale == 1 ? 33 : d->scale == 2 ? 31 : 32; }
 /* the rounding position (p) in s: 23 + 8, 24 + 8, 22 + 8 */
 static inline int r_bit(const dsp56k_t *d) { return d->scale == 1 ? 32 : d->scale == 2 ? 30 : 31; }

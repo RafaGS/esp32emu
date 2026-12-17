@@ -1,8 +1,8 @@
 /*
  * Motorola DSP56001 core (the DSP56000 family's 24-bit DSP), for the SGI
  * IRIS Indigo R3000's audio processor (../esp32sgi: IRIX's audio runs on
- * the IP12's DSP56001) and a future Atari Falcon030 (its DSP56001 at 32
- * MHz). The design, with every fact's source in Motorola's manuals, is
+ * the IP12's DSP56001) and the Atari Falcon030 (its DSP56001 at 32 MHz:
+ * ../esp32ste's falcon_dsp.c, in sdltt, since 2026-12-17). The design, with every fact's source in Motorola's manuals, is
  * docs/dsp56001-sketch-2026-12-07.md ("the sketch" below, its section
  * numbers in brackets).
  *
