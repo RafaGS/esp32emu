@@ -444,6 +444,28 @@ static void test_line_f_move16(void)
     }
 }
 
+#if defined(M68K_68020) || defined(M68K_68030)
+/* Without m68k_set_fpu() an FPU instruction takes line 1111 (a 68030
+ * alone: a Falcon's; it ran as an FPU's before 2026-12-17); with it, it runs */
+static void test_fpu_absent(void)
+{
+    const unsigned short code[] = { 0xF200, 0x00A2, 0x4E71, 0x4E72, 0x2700 };   /* fadd.x fp0,fp1; nop; stop */
+    m68k_set_fpu(0);
+    load(code, 5);
+    wr32(0x02C, 0x0B00);            /* line 1111 */
+    wr16(0x0B00, 0x4E72);           /* STOP #$2700 */
+    wr16(0x0B02, 0x2700);
+    m68k_execute(1000);
+    CHECK(reg(M68K_REG_PC) == 0xB04, "no FPU: PC %06x, expected the line 1111 handler", reg(M68K_REG_PC));
+    CHECK(rd32(reg(M68K_REG_SP) + 2) == 0x1000, "no FPU: stacked PC %06x, expected the FADD's",
+          rd32(reg(M68K_REG_SP) + 2));
+    m68k_set_fpu(2);
+    load(code, 5);
+    m68k_execute(1000);
+    CHECK(reg(M68K_REG_PC) == 0x100A, "a 68882: PC %06x, expected past the FADD and the NOP's STOP", reg(M68K_REG_PC));
+}
+#endif
+
 static void test_address_error(void)
 {
     const unsigned short code[] = { 0x3039, 0x0000, 0x1001, 0x4E71 };  /* MOVE.W $1001.L,D0 */
@@ -753,6 +775,7 @@ int main(void)
 #endif
     test_trace(1);
     test_line_f_move16();
+    test_fpu_absent();
     test_fpu_save_restore();
 #ifdef M68K_68030
     test_movem_pd_writes(1);

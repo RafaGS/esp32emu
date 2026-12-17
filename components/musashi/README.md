@@ -80,6 +80,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 29. `0029` program-space reads through `m68k_fetch_memory_*()` (`M68K_FETCH_CALLBACKS`).
 30. `0030` MOVEM.L to -(An) a long at a time on the 68030 and up.
 31. `0031` a 68881's and a 68882's own instruction times.
+32. `0032` a 68030 without `m68k_set_fpu()` takes line 1111 for FPU instructions.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -92,6 +93,18 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 
 ### What the patches change, by topic
 
+- A 68030 without an FPU (`m68k_in.c`'s two FPU opcode handlers,
+  regenerated; 2026-12-17): they ran the FPU on any 68030 or 68040,
+  whatever `m68k_set_fpu()` said, so a 68030 alone (the Atari Falcon's,
+  a stock one) behaved as if a coprocessor sat beside it: TOS 4 found an
+  FPU and GEMBench timed its Float Math on a machine that has none. Now
+  the 68040's own FPU, or the 68881/68882 `m68k_set_fpu()` puts beside a
+  68020 or 68030; a 68030 alone takes line 1111 (the vector, the opcode's
+  address stacked), as the chip does. esp32mac3 (the LC II and LC III, a
+  68882 in their FPU slot) says `m68k_set_fpu(2)` itself since: it had got
+  a 68881's times by this accident. `test_fpu_absent()` (the 68020's and
+  68030's builds): an FADD takes line 1111 without the FPU and runs with
+  a 68882; the old handlers fail it.
 - A 68881's and a 68882's times (`m68kfpu.c`, `m68kcpu.c`, 2026-12-17):
   the FPU instructions were charged a 68040's few clocks (FADD 9, FMUL
   11, FDIV 43, every transcendental 400) beside any CPU; a 68881/68882

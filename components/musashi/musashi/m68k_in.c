@@ -939,7 +939,9 @@ M68KMAKE_OP(1111, 0, ., .)
 
 M68KMAKE_OP(040fpu0, 32, ., .)
 {
-	if(CPU_TYPE_IS_030_PLUS(CPU_TYPE) || m68ki_cpu.has_fpu)
+	/* the 68040's own FPU, or a 68881/68882 beside a 68020/68030 (m68k_set_fpu()):
+	   a 68030 alone takes line 1111, as a Falcon's does */
+	if(CPU_TYPE_IS_040_PLUS(CPU_TYPE) || m68ki_cpu.has_fpu)
 	{
 		m68040_fpu_op0();
 		return;
@@ -950,7 +952,7 @@ M68KMAKE_OP(040fpu0, 32, ., .)
 
 M68KMAKE_OP(040fpu1, 32, ., .)
 {
-	if(CPU_TYPE_IS_030_PLUS(CPU_TYPE) || m68ki_cpu.has_fpu)
+	if(CPU_TYPE_IS_040_PLUS(CPU_TYPE) || m68ki_cpu.has_fpu)
 	{
 		m68040_fpu_op1();
 		return;
