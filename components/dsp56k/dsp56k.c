@@ -1749,6 +1749,20 @@ uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *
         *tx_flags = 0;
         return 0;
     }
+    if (rx_flags & DSP56K_SSI_RX_ONLY) {
+        /* the receiver's clock alone: RFS, the word in (TX, TFS untouched) */
+        d->ssi.sr = (uint8_t)((d->ssi.sr & ~0x08) | ((rx_flags & DSP56K_SSI_FIRST) ? 0x08 : 0));
+        if ((d->ssi.crb & SSI_RE) && (rx_flags & DSP56K_SSI_RX_VALID)) {
+            if (d->ssi.sr & SSISR_RDF) {
+                d->ssi.sr |= SSISR_ROE;
+            } else {
+                d->ssi.rx = rx & W24;
+                d->ssi.sr |= SSISR_RDF;
+            }
+        }
+        *tx_flags = 0;
+        return 0;
+    }
     if (rx_flags & DSP56K_SSI_FIRST) {
         d->ssi.sr |= 0x0C;                              /* TFS, RFS */
     } else {

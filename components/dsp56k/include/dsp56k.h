@@ -140,6 +140,8 @@ enum {
 enum {
     DSP56K_SSI_RX_VALID = 0x01,                     /* a word was received in this slot */
     DSP56K_SSI_FIRST = 0x02,                        /* the frame's first slot (TFS/RFS) */
+    DSP56K_SSI_RX_ONLY = 0x04,                      /* the receiver's clock alone (asynchronous mode:
+                                                       SC0/SC1 apart from SCK/SC2): TX and TFS untouched */
     DSP56K_SSI_TX_VALID = 0x10,                     /* returned: STD drove a word (else high-Z: TSR) */
     DSP56K_SSI_TX_UNDERRUN = 0x20,                  /* returned: TUE, the last word sent again */
 };
@@ -479,7 +481,10 @@ void dsp56k_host_write(dsp56k_t *d, int reg, uint8_t v);
 /* SSI with external clocks: the machine's frame (normal mode) or time slot
  * (network mode) ends now. rx is the word shifted in on SRD (MSB-aligned to
  * the word length, flags DSP56K_SSI_RX_VALID, DSP56K_SSI_FIRST at frame
- * sync); returns the word STD sent in it, with *tx_flags.
+ * sync); returns the word STD sent in it, with *tx_flags. With
+ * DSP56K_SSI_RX_ONLY a slot of the receiver's own clock (the Falcon's
+ * handshake transfers from DMA): the transmitter and TFS untouched, RFS by
+ * DSP56K_SSI_FIRST, nothing sent.
  */
 uint32_t dsp56k_ssi_slot(dsp56k_t *d, uint32_t rx, unsigned rx_flags, unsigned *tx_flags);
 

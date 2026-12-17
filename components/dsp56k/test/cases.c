@@ -320,6 +320,22 @@ static void test_peripherals(void)
     out = dsp56k_ssi_slot(&s_d, 0, 0, &f);
     CHECK("SSI: TE cleared and set again mid-frame: waits again", f == 0 && !(s_d.ssi.sr & 0x10), 1);
 
+    /* a slot of the receiver's clock alone (the Falcon's DMA handshake):
+       the word in, RDF, RFS by FIRST; the transmitter and TFS untouched */
+    fresh(0);
+    s_d.pcc = 0x1F8;
+    s_d.ssi.crb = 0x3000;                               /* TE, RE: nothing in TX */
+    out = dsp56k_ssi_slot(&s_d, 0, DSP56K_SSI_FIRST, &f);   /* (the transmitter live, its word sent) */
+    s_d.ssi.sr &= (uint8_t)~0x9C;                       /* (RDF, TUE, TFS, RFS clear) */
+    uint8_t tde = s_d.ssi.sr & 0x40;
+    out = dsp56k_ssi_slot(&s_d, 0x123400, DSP56K_SSI_RX_VALID | DSP56K_SSI_RX_ONLY, &f);
+    CHECK("SSI: RX only: the word in, RDF", s_d.ssi.rx == 0x123400 && (s_d.ssi.sr & 0x80), 1);
+    CHECK("SSI: RX only: nothing sent, no underrun, TDE and TFS as they were",
+          out == 0 && f == 0 && !(s_d.ssi.sr & 0x14) && (s_d.ssi.sr & 0x40) == tde, 1);
+    out = dsp56k_ssi_slot(&s_d, 0x567800, DSP56K_SSI_RX_VALID | DSP56K_SSI_RX_ONLY | DSP56K_SSI_FIRST, &f);
+    CHECK("SSI: RX only: overrun keeps the word, ROE; RFS alone", s_d.ssi.rx == 0x123400 &&
+          (s_d.ssi.sr & 0x20) && (s_d.ssi.sr & 0x0C) == 0x08, 1);
+
     /* the host interface: a DSP word to the host (HTX -> RX), HF2/HF3 */
     fresh(0);
     s_d.pc = 0x100;
