@@ -1007,7 +1007,8 @@ boards send none of them and their page reads as before.
   12-17): the web server's two transfer stacks (4 KB each, main SRAM since
   2026-12-04) left the emulation stack too little from 640cbc9 on, and
   esp32ami ran its Workbench at 40% (core 1 100%, the samples on the ROM
-  setjmp's first FPU store: Musashi's one setjmp a slice); found on the
+  setjmp's first FPU store: Musashi's one setjmp a slice), and esp32sun's
+  PROM took ~305 s to its banner instead of ~22 s; found on the
   board by bisecting (esp32ami 121906c with esp32emu's commits since
   2026-11-28) and reading core 1's stack pointer through OpenOCD. Since
   then `make_task()` (`emu.c`) asks for DMA-capable internal RAM on the
