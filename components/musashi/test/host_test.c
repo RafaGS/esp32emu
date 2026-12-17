@@ -465,6 +465,21 @@ static void test_line_f_coprocessors(void)
     }
 }
 
+/* CACR keeps the CPU's own bits: a 68030's 0-4 and 8-13 (bit 15, the
+ * 68040's instruction cache, stuck before: the LC III's ROM took it for a
+ * 68040), a 68020's 0-3 */
+static void test_cacr_bits(void)
+{
+    const unsigned short code[] = { 0x70FF, 0x4E7B, 0x0002, 0x4E7A, 0x1002, 0x4E72, 0x2700 };  /* moveq #-1,d0; movec d0,cacr; movec cacr,d1 */
+    load(code, 7);
+    m68k_execute(1000);
+#ifdef M68K_68030
+    CHECK(reg(M68K_REG_D1) == 0x3F1F, "68030: CACR read back %08x, expected 00003f1f", reg(M68K_REG_D1));
+#else
+    CHECK(reg(M68K_REG_D1) == 0x000F, "68020: CACR read back %08x, expected 0000000f", reg(M68K_REG_D1));
+#endif
+}
+
 /* Without m68k_set_fpu() an FPU instruction takes line 1111 (a 68030
  * alone: a Falcon's; it ran as an FPU's before 2026-12-17); with it, it runs */
 static void test_fpu_absent(void)
@@ -796,6 +811,7 @@ int main(void)
     test_trace(1);
     test_line_f_move16();
     test_line_f_coprocessors();
+    test_cacr_bits();
     test_fpu_absent();
     test_fpu_save_restore();
 #ifdef M68K_68030

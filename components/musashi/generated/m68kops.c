@@ -22337,14 +22337,17 @@ static void m68k_op_movec_32_rc(void)
 				/* Only EC020 and later have CACR */
 				if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 				{
-					/* 68030 can write all bits except 5-7, 040 can write all */
+					/* the 68030 has bits 0-4 and 8-13 (the clear bits kept as
+					   written: a machine's cache model acts on them), the 040 all; a
+					   68030's bit 15 stuck before, and Mac ROMs take that for a 68040's
+					   cache enable (then its CINVA, line 1111 on a 68030) */
 					if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 					{
 						REG_CACR = REG_DA[(word2 >> 12) & 15];
 					}
 					else if (CPU_TYPE_IS_030_PLUS(CPU_TYPE))
 					{
-						REG_CACR = REG_DA[(word2 >> 12) & 15] & 0xff1f;
+						REG_CACR = REG_DA[(word2 >> 12) & 15] & 0x3f1f;
 					}
 					else
 					{

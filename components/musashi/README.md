@@ -82,6 +82,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 31. `0031` a 68881's and a 68882's own instruction times.
 32. `0032` a 68030 without `m68k_set_fpu()` takes line 1111 for FPU instructions.
 33. `0033` a coprocessor other than the MMU or the FPU takes line 1111 on the 68020 and 68030.
+34. `0034` a 68030's CACR keeps its own bits (0-4, 8-13).
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -195,6 +196,16 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   `test/host_test.c`'s `test_line_f_coprocessors()` (the 68020 and
   68030 builds) fails 14 checks on the old code; every `make run-*`
   passes.
+- A 68030's CACR (`m68k_in.c`'s MOVEC, regenerated, 2026-12-17): it kept
+  bits 14 and 15 as well ($FF1F), which a 68030 hasn't. The LC III's ROM
+  sets bit 15 (the 68040's instruction cache enable) to tell a 68040, saw
+  it stick, and ran the 68040's CINVA: harmless while that ran as
+  nothing, line 1111 (patch 0033) at a point with no handler, and the LC
+  III's screen stayed black. Now $3F1F: bits 0-4 and 8-13, the clear bits
+  (CEI, CI, CED, CD) kept as written, as before, for the machines' cache
+  models (esp32ste's TT acts on them and clears them). The LC III to the
+  Finder from System 7.5.5 again (esp32mac3's host build).
+  `test_cacr_bits()` (the 68020's $0F too); every `make run-*` passes.
 - MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
   static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's
   handlers, each later CPU's own checking the CPU type itself, and MOVE16
