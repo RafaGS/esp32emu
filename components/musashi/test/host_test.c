@@ -25,21 +25,50 @@ static unsigned int rd32(unsigned int a) { return (rd16(a) << 16) | rd16(a + 2);
 static void wr16(unsigned int a, unsigned int v) { ram[a] = v >> 8; ram[a + 1] = v; }
 static void wr32(unsigned int a, unsigned int v) { wr16(a, v >> 16); wr16(a + 2, v); }
 
+static int data_reads;              /* (counted for the fetch callbacks' check) */
 unsigned int m68k_read_memory_8(unsigned int a)
 {
+    data_reads++;
     if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 0);
     return a < RAM_SIZE ? ram[a] : 0;
 }
 unsigned int m68k_read_memory_16(unsigned int a)
 {
+    data_reads++;
     if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 0);
     return a < RAM_SIZE ? rd16(a) : 0;
 }
 unsigned int m68k_read_memory_32(unsigned int a)
 {
+    data_reads++;
     if (a >= BERR_BASE && a < BERR_BASE + 0x1000) m68k_bus_error(a, 0);
     return a < RAM_SIZE ? rd32(a) : 0;
 }
+
+#ifdef M68K_FETCH_CALLBACKS
+/* Program space's reads (M68K_FETCH_CALLBACKS): counted, and whether one
+ * read FETCH_MARK (a PC-relative operand) */
+#define FETCH_MARK      0x1012
+static int fetches, fetched_mark;
+unsigned int m68k_fetch_memory_8(unsigned int a)
+{
+    fetches++;
+    fetched_mark |= a == FETCH_MARK;
+    return a < RAM_SIZE ? ram[a] : 0;
+}
+unsigned int m68k_fetch_memory_16(unsigned int a)
+{
+    fetches++;
+    fetched_mark |= a == FETCH_MARK;
+    return a < RAM_SIZE ? rd16(a) : 0;
+}
+unsigned int m68k_fetch_memory_32(unsigned int a)
+{
+    fetches++;
+    fetched_mark |= a == FETCH_MARK;
+    return a < RAM_SIZE ? rd32(a) : 0;
+}
+#endif
 unsigned int m68k_read_disassembler_16(unsigned int a) { return a < RAM_SIZE ? rd16(a) : 0; }
 unsigned int m68k_read_disassembler_32(unsigned int a) { return a < RAM_SIZE ? rd32(a) : 0; }
 void m68k_write_memory_8(unsigned int a, unsigned int v)
@@ -156,6 +185,30 @@ static void test_addq_an_cycles(void)
     m68k_execute(800);
     CHECK(reg(M68K_REG_A0) == 100, "addq.w #1,a0: %u in 800 cycles, expected 100 (8 each)", reg(M68K_REG_A0));
 }
+
+#ifdef M68K_FETCH_CALLBACKS
+/* Opcodes, extension words and a PC-relative operand through the fetch
+ * callbacks, the one absolute operand through the data ones */
+static void test_fetch_reads(void)
+{
+    unsigned short code[] = {
+        0x303A, 0x0010,                 /* move.w (16,pc),d0: $1012 */
+        0x3238, 0x2000,                 /* move.w $2000.w,d1 */
+        0x4E71,                         /* nop */
+        0x33FC, 0x0000, 0x00F0, 0x0000, /* move.w #0,$F00000: the slice's end */
+    };
+    load(code, sizeof(code) / 2);
+    wr16(FETCH_MARK, 0x1234);
+    wr16(0x2000, 0x5678);
+    fetches = fetched_mark = data_reads = 0;
+    m68k_execute(1000);
+    CHECK((reg(M68K_REG_D0) & 0xFFFF) == 0x1234 && (reg(M68K_REG_D1) & 0xFFFF) == 0x5678, "d0 %x d1 %x",
+          reg(M68K_REG_D0), reg(M68K_REG_D1));
+    CHECK(fetched_mark, "the PC-relative operand wasn't a fetch");
+    CHECK(data_reads == 1, "%d data reads, expected 1 (move.w $2000.w)", data_reads);
+    CHECK(fetches >= 8, "%d fetches, expected the 9 words' (and the operand)", fetches);
+}
+#endif
 
 static void test_bus_error(void)
 {
@@ -639,6 +692,9 @@ int main(void)
     test_trace(1);
     test_line_f_move16();
     test_fpu_save_restore();
+#ifdef M68K_FETCH_CALLBACKS
+    test_fetch_reads();
+#endif
     return done();
 #endif
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);

@@ -77,6 +77,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 26. `0026` FSAVE and FRESTORE through every control addressing mode.
 27. `0027` `m68k_mmu_walking()`: the MMU's table walk as supervisor data.
 28. `0028` a 68882's FSAVE frames (`m68k_set_fpu(2)`).
+29. `0029` program-space reads through `m68k_fetch_memory_*()` (`M68K_FETCH_CALLBACKS`).
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -89,6 +90,20 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
 
 ### What the patches change, by topic
 
+- Program-space reads through their own callbacks (`m68kcpu.h`,
+  `m68k.h`, `m68kconf.h`, 2026-12-17; `-DM68K_FETCH_CALLBACKS`, Musashi's
+  `M68K_FETCH_READS`): every read with function code 2 or 6 (opcodes,
+  extension words, PC-relative operands) goes to the machine's
+  `m68k_fetch_memory_8/16/32()` after the MMU's translation, data reads to
+  `m68k_read_memory_*()` as before. A 68030's instruction cache sees
+  exactly those: the Atari TT's (sdltt, esp32ste's `ST_TT` build) times
+  its caches and memories by them. `M68K_SEPARATE_READS` can't serve
+  there: its immediate reads skip the MMU (its translation code names a
+  variable that isn't there). The test inlines to nothing for data reads
+  (their function code's bit 0 is set). `test_fetch_reads()` (`make
+  run-030`'s second build): opcodes, extension words and a PC-relative
+  operand through the fetch callbacks, an absolute one through the data
+  ones (with the test planted wrong, all three checks fail).
 - A 68882 (`m68kfpu.c`, `m68k_set_fpu(2)`, 2026-12-17): FSAVE wrote the
   68881's IDLE frame only ($1F18, 28 bytes), which is what programs size
   the chip by; the Atari TT has a 68882. With 2 FSAVE writes the 68882's

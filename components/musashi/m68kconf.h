@@ -104,6 +104,16 @@
 #else
 #define M68K_SEPARATE_READS         OPT_OFF
 #endif
+/* Reads in program space (FC 2 and 6: opcodes, extension words, PC-relative
+ * operands) through m68k_fetch_memory_8/16/32() after the MMU's
+ * translation (-DM68K_FETCH_CALLBACKS: the Atari TT's 68030, its
+ * instruction cache's timing); unlike M68K_SEPARATE_READS, with the MMU
+ */
+#ifdef M68K_FETCH_CALLBACKS
+#define M68K_FETCH_READS            OPT_ON
+#else
+#define M68K_FETCH_READS            OPT_OFF
+#endif
 #define M68K_SIMULATE_PD_WRITES     OPT_OFF
 #define M68K_EMULATE_FC             OPT_OFF
 #define M68K_SET_FC_CALLBACK(A)     your_set_fc_handler_function(A)

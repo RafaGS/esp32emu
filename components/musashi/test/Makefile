@@ -18,6 +18,7 @@ run-020:
 # the 68030 with its MMU (the Macs' LC II and LC III, the TT)
 run-030:
 	$(MAKE) BUILD=build/030 CFLAGS="$(CFLAGS) -DM68K_68030" run
+	$(MAKE) BUILD=build/030-fetch CFLAGS="$(CFLAGS) -DM68K_68030 -DM68K_FETCH_CALLBACKS" run
 
 # the Atari ST's: whole 4-cycle bus slots, the divisions' real time, the
 # bus error frame's whole address

@@ -194,6 +194,16 @@ unsigned int  m68k_read_pcrelative_8(unsigned int address);
 unsigned int  m68k_read_pcrelative_16(unsigned int address);
 unsigned int  m68k_read_pcrelative_32(unsigned int address);
 
+/* esp32emu: M68K_FETCH_READS (m68kconf.h, -DM68K_FETCH_CALLBACKS): every
+ * read in program space (opcodes, extension words, PC-relative operands)
+ * through these instead, after the MMU's translation, as a 68020/030's
+ * instruction cache sees them (the Atari TT's, sdltt); data reads stay
+ * with m68k_read_memory_*()
+ */
+unsigned int  m68k_fetch_memory_8(unsigned int address);
+unsigned int  m68k_fetch_memory_16(unsigned int address);
+unsigned int  m68k_fetch_memory_32(unsigned int address);
+
 /* Memory access for the disassembler */
 unsigned int m68k_read_disassembler_8  (unsigned int address);
 unsigned int m68k_read_disassembler_16 (unsigned int address);

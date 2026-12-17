@@ -1526,6 +1526,10 @@ static inline uint m68ki_read_8_fc(uint address, uint fc)
 	    address = pmmu_translate(address, fc, 0);
 #endif
 
+#if M68K_FETCH_READS
+	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
+		return m68k_fetch_memory_8(ADDRESS_68K(address));
+#endif
 	return m68k_read_memory_8(ADDRESS_68K(address));
 }
 static inline uint m68ki_read_16_fc(uint address, uint fc)
@@ -1540,6 +1544,10 @@ static inline uint m68ki_read_16_fc(uint address, uint fc)
 	    address = pmmu_translate(address, fc, 0);
 #endif
 
+#if M68K_FETCH_READS
+	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
+		return m68k_fetch_memory_16(ADDRESS_68K(address));
+#endif
 	return m68k_read_memory_16(ADDRESS_68K(address));
 }
 static inline uint m68ki_read_32_fc(uint address, uint fc)
@@ -1554,6 +1562,10 @@ static inline uint m68ki_read_32_fc(uint address, uint fc)
 	    address = pmmu_translate(address, fc, 0);
 #endif
 
+#if M68K_FETCH_READS
+	if ((fc & 3) == FUNCTION_CODE_USER_PROGRAM)    /* (2 and 6: a constant where inlined) */
+		return m68k_fetch_memory_32(ADDRESS_68K(address));
+#endif
 	return m68k_read_memory_32(ADDRESS_68K(address));
 }
 
