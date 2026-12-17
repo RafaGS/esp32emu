@@ -101,6 +101,13 @@ struct usernet {
     udp_t udp[UDP_FLOWS];
     int listen_fd[USERNET_FORWARDS];
     usernet_stats_t st;
+    /* The SLIP line: a packet coming in (its Ethernet header's 14 bytes
+       first), the bytes of one going out */
+    uint8_t slip_in[USERNET_FRAME_MAX];
+    int slip_in_len;
+    bool slip_esc, slip_bad;
+    uint8_t slip_out[2 * USERNET_FRAME_MAX + 2];
+    int slip_out_len, slip_out_pos;
 };
 
 static const uint8_t GW_MAC[6] = { 0x52, 0x55, 0xC0, 0x00, 0x02, 0x02 };
@@ -1053,6 +1060,120 @@ void usernet_from_guest(usernet_t *u, const uint8_t *f, int len)
         break;
     default:
         break;
+    }
+}
+
+/* ---- The SLIP line ---- */
+
+enum { SLIP_END = 0xC0, SLIP_ESC = 0xDB, SLIP_ESC_END = 0xDC, SLIP_ESC_ESC = 0xDD };
+static const uint8_t SLIP_MAC[6] = { 0x02, 0x53, 0x4C, 0x49, 0x50, 0x00 };   /* the guest's, made up */
+
+void usernet_slip_from_guest(usernet_t *u, uint8_t byte)
+{
+    if (byte == SLIP_END) {
+        int n = u->slip_in_len;
+        bool ok = !u->slip_bad && n >= 14 + 20 && (u->slip_in[14] >> 4) == 4;
+        u->slip_in_len = 0;
+        u->slip_esc = u->slip_bad = false;
+        if (ok) {                                       /* (an END alone, noise, CSLIP's packets: dropped) */
+            memcpy(u->slip_in, GW_MAC, 6);
+            memcpy(u->slip_in + 6, SLIP_MAC, 6);
+            put16(u->slip_in + 12, 0x0800);
+            usernet_from_guest(u, u->slip_in, n);
+        }
+        return;
+    }
+    if (byte == SLIP_ESC) {
+        u->slip_esc = true;
+        return;
+    }
+    if (u->slip_esc) {
+        u->slip_esc = false;
+        byte = byte == SLIP_ESC_END ? SLIP_END : byte == SLIP_ESC_ESC ? SLIP_ESC : byte;
+    }
+    if (u->slip_in_len == 0) {
+        u->slip_in_len = 14;
+    }
+    if (u->slip_in_len >= USERNET_FRAME_MAX) {
+        u->slip_bad = true;                             /* (too long for a frame: dropped at its END) */
+        return;
+    }
+    u->slip_in[u->slip_in_len++] = byte;
+}
+
+/* The next frame for the guest onto the line: an IP packet to it as SLIP,
+ * an ARP request for its address answered as if it had (the guest is at
+ * SLIP_MAC), anything else dropped */
+static bool slip_next(usernet_t *u)
+{
+    const uint8_t *f;
+    int len;
+    while ((len = usernet_peek(u, &f)) > 0) {
+        uint16_t type = len >= 14 ? get16(f + 12) : 0;
+        if (type == 0x0806 && len >= 14 + 28 && get16(f + 14 + 6) == 1) {
+            uint8_t r[60] = { 0 };
+            uint32_t tip = get32(f + 14 + 24);
+            memcpy(r, GW_MAC, 6);
+            memcpy(r + 6, SLIP_MAC, 6);
+            put16(r + 12, 0x0806);
+            put16(r + 14, 1);
+            put16(r + 16, 0x0800);
+            r[18] = 6;
+            r[19] = 4;
+            put16(r + 20, 2);
+            memcpy(r + 22, SLIP_MAC, 6);
+            put32(r + 28, tip);
+            memcpy(r + 32, f + 14 + 8, 6);
+            memcpy(r + 38, f + 14 + 14, 4);
+            usernet_pop(u);
+            usernet_from_guest(u, r, 60);               /* (usernet learns the guest's address from it) */
+            continue;
+        }
+        if (type != 0x0800 || len < 14 + 20 || (f[0] & 1)) {
+            usernet_pop(u);                             /* (broadcasts: RIP stays off the line) */
+            continue;
+        }
+        int total = get16(f + 14 + 2);                  /* (the packet's own length: frames are padded to 60) */
+        if (total < 20 || 14 + total > len) {
+            usernet_pop(u);
+            continue;
+        }
+        uint8_t *o = u->slip_out;
+        int n = 0;
+        o[n++] = SLIP_END;                              /* (RFC 1055: an END first flushes the line's noise) */
+        for (int i = 0; i < total; i++) {
+            uint8_t b = f[14 + i];
+            if (b == SLIP_END) {
+                o[n++] = SLIP_ESC;
+                o[n++] = SLIP_ESC_END;
+            } else if (b == SLIP_ESC) {
+                o[n++] = SLIP_ESC;
+                o[n++] = SLIP_ESC_ESC;
+            } else {
+                o[n++] = b;
+            }
+        }
+        o[n++] = SLIP_END;
+        u->slip_out_len = n;
+        u->slip_out_pos = 0;
+        usernet_pop(u);
+        return true;
+    }
+    return false;
+}
+
+int usernet_slip_peek(usernet_t *u)
+{
+    if (u->slip_out_pos >= u->slip_out_len && !slip_next(u)) {
+        return -1;
+    }
+    return u->slip_out[u->slip_out_pos];
+}
+
+void usernet_slip_pop(usernet_t *u)
+{
+    if (u->slip_out_pos < u->slip_out_len) {
+        u->slip_out_pos++;
     }
 }
 

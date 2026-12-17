@@ -73,6 +73,21 @@ void usernet_from_guest(usernet_t *u, const uint8_t *frame, int len);
 int usernet_peek(usernet_t *u, const uint8_t **frame);
 void usernet_pop(usernet_t *u);
 
+/* A SLIP line (RFC 1055) instead of an Ethernet (2026-12-17: STinG and
+ * MiNT-Net's slattach on an Atari's serial port): the bytes the guest's
+ * serial port sends go in one at a time, the bytes for it come out of
+ * usernet_slip_peek()/usernet_slip_pop() as its receiver can take them.
+ * Its IP packets go to and from the network as frames would, an Ethernet
+ * header made up around them; the network's broadcasts (RIP) stay off the
+ * line (a point-to-point link: the guest routes to it by hand). Use either
+ * the frames or the line on a usernet, not both. Compressed (CSLIP)
+ * packets are dropped. */
+void usernet_slip_from_guest(usernet_t *u, uint8_t byte);
+/* The next byte for the guest (-1: none); it stays the next until
+ * usernet_slip_pop() */
+int usernet_slip_peek(usernet_t *u);
+void usernet_slip_pop(usernet_t *u);
+
 /* The sockets and the timers; now_ms a millisecond clock (it may wrap) */
 void usernet_poll(usernet_t *u, uint32_t now_ms);
 

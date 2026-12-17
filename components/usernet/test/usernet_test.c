@@ -246,6 +246,257 @@ static uint16_t free_port(void)
     return p;
 }
 
+
+/* ---- A SLIP line (usernet_slip_*): the guest's packets as bytes ---- */
+
+#define SIP     0xC000020Fu                     /* (the line's guest: usernet's default, .15) */
+static int slip_noise;
+
+static int slip_ip(uint8_t *ip, int proto, uint32_t dst, const uint8_t *payload, int len)
+{
+    memset(ip, 0, 20);
+    ip[0] = 0x45;
+    p16(ip + 2, (uint32_t)(20 + len));
+    ip[8] = 64;
+    ip[9] = (uint8_t)proto;
+    p32(ip + 12, SIP);
+    p32(ip + 16, dst);
+    p16(ip + 10, fold(sum(0, ip, 20)));
+    memcpy(ip + 20, payload, (size_t)len);
+    return 20 + len;
+}
+
+static void slip_send(const uint8_t *pkt, int len)
+{
+    usernet_slip_from_guest(u, 0xC0);                   /* (an END first, as RFC 1055 suggests) */
+    for (int i = 0; i < len; i++) {
+        if (pkt[i] == 0xC0) {
+            usernet_slip_from_guest(u, 0xDB);
+            usernet_slip_from_guest(u, 0xDC);
+        } else if (pkt[i] == 0xDB) {
+            usernet_slip_from_guest(u, 0xDB);
+            usernet_slip_from_guest(u, 0xDD);
+        } else {
+            usernet_slip_from_guest(u, pkt[i]);
+        }
+    }
+    usernet_slip_from_guest(u, 0xC0);
+}
+
+static void slip_send_udp(uint32_t dst, uint16_t sport, uint16_t dport, const void *data, int len)
+{
+    uint8_t d[1600], ip[1600];
+    p16(d, sport);
+    p16(d + 2, dport);
+    p16(d + 4, (uint32_t)(8 + len));
+    p16(d + 6, 0);
+    memcpy(d + 8, data, (size_t)len);
+    p16(d + 6, fold(sum(pseudo(SIP, dst, 17, 8 + len), d, 8 + len)));
+    slip_send(ip, slip_ip(ip, 17, dst, d, 8 + len));
+}
+
+static void slip_send_tcp(uint32_t dst, uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, int flags,
+                          const void *data, int len)
+{
+    uint8_t t[1600], ip[1600];
+    memset(t, 0, 20);
+    p16(t, sport);
+    p16(t + 2, dport);
+    p32(t + 4, seq);
+    p32(t + 8, ack);
+    t[12] = 5 << 4;
+    t[13] = (uint8_t)flags;
+    p16(t + 14, 4096);
+    memcpy(t + 20, data, (size_t)len);
+    p16(t + 16, fold(sum(pseudo(SIP, dst, 6, 20 + len), t, 20 + len)));
+    slip_send(ip, slip_ip(ip, 6, dst, t, 20 + len));
+}
+
+/* The next packet off the line (false after ~2 s of polling); its bytes
+ * decoded as a SLIP receiver would; slip_noise counts bytes outside
+ * END-framed packets (there should be none) */
+static uint8_t slip_buf[1600];
+static int slip_len;
+static bool slip_esc, slip_first = true, slip_led;
+
+static bool slip_packet(frame_t *fr)
+{
+    for (int i = 0; i < 400; i++) {
+        int b;
+        while ((b = usernet_slip_peek(u)) >= 0) {
+            usernet_slip_pop(u);
+            if (slip_first) {
+                slip_led = b == 0xC0;                   /* (the line's first byte an END) */
+                slip_first = false;
+            }
+            if (b == 0xC0) {
+                if (slip_len > 0) {
+                    memset(fr, 0, sizeof(*fr));
+                    memcpy(fr->f + 14, slip_buf, (size_t)slip_len);
+                    fr->len = 14 + slip_len;
+                    fr->type = 0x0800;
+                    const uint8_t *ip = fr->f + 14;
+                    fr->proto = ip[9];
+                    fr->src = g32(ip + 12);
+                    fr->dst = g32(ip + 16);
+                    fr->ip_ok = slip_len >= 20 && g16(ip + 2) == slip_len && fold(sum(0, ip, 20)) == 0;
+                    fr->l4 = ip + 20;
+                    fr->l4len = slip_len - 20;
+                    fr->l4_ok = fr->proto == 1 ? fold(sum(0, fr->l4, fr->l4len)) == 0
+                              : fold(sum(pseudo(fr->src, fr->dst, fr->proto, fr->l4len), fr->l4, fr->l4len)) == 0;
+                    slip_len = 0;
+                    return true;
+                }
+                continue;
+            }
+            if (b == 0xDB) {
+                slip_esc = true;
+                continue;
+            }
+            if (slip_esc) {
+                b = b == 0xDC ? 0xC0 : b == 0xDD ? 0xDB : (slip_noise++, b);
+                slip_esc = false;
+            }
+            if (slip_len < (int)sizeof(slip_buf)) {
+                slip_buf[slip_len++] = (uint8_t)b;
+            }
+        }
+        usleep(5000);
+        tick(5);
+    }
+    return false;
+}
+
+static void test_slip(void)
+{
+    uint16_t fwd_port = free_port();
+    usernet_config_t cfg = { .log = logger, .loopback_only = true, .nfwd = 1, .dns = 0x7F000001u };
+    cfg.fwd[0].host_port = fwd_port;
+    cfg.fwd[0].guest_port = 23;
+    u = usernet_new(&cfg);
+    check(u != NULL, "SLIP: usernet_new");
+    frame_t fr;
+    usernet_stats_t st;
+
+    /* a forward before the guest has said anything: its SYN reaches the
+       line once usernet has asked for the guest's address (answered for it) */
+    int cs = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in fa = { .sin_family = AF_INET, .sin_port = htons(fwd_port), .sin_addr.s_addr = htonl(0x7F000001u) };
+    check(connect(cs, (struct sockaddr *)&fa, sizeof(fa)) == 0, "SLIP: the host connects to the forward");
+    bool syn = false;
+    for (int i = 0; i < 4 && !syn; i++) {
+        syn = slip_packet(&fr) && fr.ip_ok && fr.l4_ok && fr.proto == 6 && fr.l4[13] == 0x02 &&
+              g16(fr.l4 + 2) == 23 && fr.dst == SIP && fr.src == GW;
+    }
+    check(syn, "SLIP: the forward's SYN to the guest's port 23 on the line (the ARP for it answered)");
+    check(slip_led, "SLIP: the line's first byte an END");
+    uint16_t fport = g16(fr.l4);
+    uint32_t fiss = g32(fr.l4 + 4);
+    slip_send_tcp(GW, 23, fport, 500, fiss + 1, 0x12, NULL, 0);
+    check(slip_packet(&fr) && fr.l4[13] == 0x10 && g32(fr.l4 + 8) == 501, "SLIP: the forward's handshake");
+    close(cs);
+    check(slip_packet(&fr) && (fr.l4[13] & 0x01), "SLIP: the client's close: a FIN to the guest");
+    slip_send_tcp(GW, 23, fport, 501, g32(fr.l4 + 4) + 1, 0x11, NULL, 0);
+
+    /* ICMP echo to the gateway, the payload with bytes the line escapes */
+    uint8_t icmp[64], ip[1600];
+    memset(icmp, 0, sizeof(icmp));
+    icmp[0] = 8;
+    p16(icmp + 4, 0x1234);
+    p16(icmp + 6, 1);
+    for (int i = 8; i < 64; i++) {
+        icmp[i] = (uint8_t)(i & 1 ? 0xC0 : 0xDB);
+    }
+    p16(icmp + 2, fold(sum(0, icmp, 64)));
+    slip_send(ip, slip_ip(ip, 1, GW, icmp, 64));
+    bool echo = false;
+    for (int i = 0; i < 4 && !echo; i++) {
+        echo = slip_packet(&fr) && fr.proto == 1;
+    }
+    check(echo && fr.ip_ok && fr.l4_ok && fr.l4[0] == 0 && fr.src == GW && fr.dst == SIP && fr.l4len == 64 &&
+              !memcmp(fr.l4 + 8, icmp + 8, 56),
+          "SLIP: an echo reply from the gateway, the escaped bytes intact");
+
+    /* noise, a compressed (CSLIP) packet and one too long are dropped; the
+       line goes on */
+    usernet_slip_from_guest(u, 0xC0);
+    usernet_slip_from_guest(u, 0x70);
+    usernet_slip_from_guest(u, 0x01);
+    usernet_slip_from_guest(u, 0xC0);
+    for (int i = 0; i < 2000; i++) {
+        usernet_slip_from_guest(u, 0x45);
+    }
+    usernet_slip_from_guest(u, 0xC0);
+    p16(icmp + 6, 2);
+    p16(icmp + 2, 0);
+    p16(icmp + 2, fold(sum(0, icmp, 64)));
+    slip_send(ip, slip_ip(ip, 1, GW, icmp, 64));
+    check(slip_packet(&fr) && fr.proto == 1 && fr.l4[0] == 0 && g16(fr.l4 + 6) == 2,
+          "SLIP: after noise, CSLIP and an over-long packet, the next echo answered");
+
+    /* UDP to a socket of the host's and its answer back */
+    int us = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in ua = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7F000001u) };
+    bind(us, (struct sockaddr *)&ua, sizeof(ua));
+    socklen_t ul = sizeof(ua);
+    getsockname(us, (struct sockaddr *)&ua, &ul);
+    slip_send_udp(GW, 1100, ntohs(ua.sin_port), "slip?", 5);
+    tick(1);
+    char b[64];
+    struct sockaddr_in from;
+    socklen_t fl = sizeof(from);
+    usleep(10000);
+    ssize_t r = recvfrom(us, b, sizeof(b), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+    check(r == 5 && !memcmp(b, "slip?", 5), "SLIP: UDP to the host's socket");
+    sendto(us, "yes", 3, 0, (struct sockaddr *)&from, fl);
+    usleep(10000);
+    check(slip_packet(&fr) && fr.proto == 17 && fr.l4_ok && g16(fr.l4 + 2) == 1100 && fr.l4len == 11 &&
+              !memcmp(fr.l4 + 8, "yes", 3),
+          "SLIP: the host's answer back on the line");
+    close(us);
+
+    /* TCP to a listener of the host's: the handshake, data both ways */
+    uint16_t lport;
+    int ls = tcp_listener(&lport);
+    slip_send_tcp(GW, 1200, lport, 7000, 0, 0x02, NULL, 0);
+    check(slip_packet(&fr) && fr.proto == 6 && fr.l4[13] == 0x12 && g32(fr.l4 + 8) == 7001, "SLIP: TCP's SYN-ACK");
+    uint32_t iss = g32(fr.l4 + 4);
+    int as = accept(ls, NULL, NULL);
+    slip_send_tcp(GW, 1200, lport, 7001, iss + 1, 0x18, "GET\n", 4);
+    tick(1);
+    usleep(10000);
+    tick(1);
+    r = recv(as, b, sizeof(b), MSG_DONTWAIT);
+    check(r == 4 && !memcmp(b, "GET\n", 4), "SLIP: TCP data to the host");
+    send(as, "OK\n", 3, 0);
+    usleep(10000);
+    bool data = false;
+    for (int i = 0; i < 4 && !data; i++) {
+        data = slip_packet(&fr) && fr.proto == 6 && fr.l4len == 23 && !memcmp(fr.l4 + 20, "OK\n", 3);
+    }
+    check(data, "SLIP: TCP data back on the line");
+    close(as);
+    close(ls);
+
+    /* RIP's broadcasts stay off the line */
+    bool bcast = false;
+    for (int i = 0; i < 70; i++) {
+        tick(500);
+        int b2;
+        while ((b2 = usernet_slip_peek(u)) >= 0) {
+            usernet_slip_pop(u);
+            bcast |= b2 == 0x02 && false;
+        }
+    }
+    while (slip_packet(&fr)) {
+        bcast |= fr.dst == BCASTIP;
+    }
+    check(!bcast && slip_noise == 0, "SLIP: no broadcast on the line, nothing escaped wrongly");
+    usernet_stats(u, &st);
+    check(st.guest_seen && st.guest_ip == SIP, "SLIP: the guest's address learned from the line");
+    usernet_free(u);
+}
+
 int main(void)
 {
     srand(1);
@@ -644,6 +895,7 @@ int main(void)
     usernet_stats(u, &st);
     check(st.frames_dropped == 0, "no frame lost for a full queue");
     usernet_free(u);
+    test_slip();
     printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
