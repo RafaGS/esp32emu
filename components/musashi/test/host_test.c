@@ -431,6 +431,71 @@ static void test_fpu_save_restore(void)
  * save on the Atari TT); -(An) and (An)+ swapped FPCR and FPIAR; FMOVEM.X
  * put every register at (An)'s one address, and FP7 lowest
  */
+/* The FPU's operands in every addressing mode the 68881/68882 take (each
+ * read and write helper had its own few: FMOVE.X FPn,(d8,An,Xn) wrote
+ * nothing, InShape's IS_SHADE on the TT) */
+static void test_fpu_operand_modes(void)
+{
+    m68k_set_fpu(2);
+    unsigned short code[200];
+    int n = 0;
+    code[n++] = 0xF23C; code[n++] = 0x4000; code[n++] = 0; code[n++] = 3;   /* fmove.l #3,fp0 */
+    code[n++] = 0xF230; code[n++] = 0x6800; code[n++] = 0x1004;   /* fmove.x fp0,(4,a0,d1.w) */
+    code[n++] = 0xF230; code[n++] = 0x4880; code[n++] = 0x1004;   /* fmove.x (4,a0,d1.w),fp1 */
+    code[n++] = 0xF202; code[n++] = 0x6080;                       /* fmove.l fp1,d2 */
+    code[n++] = 0xF238; code[n++] = 0x7400; code[n++] = 0x2000;   /* fmove.d fp0,($2000).w */
+    code[n++] = 0xF238; code[n++] = 0x5680; code[n++] = 0x2000;   /* fmove.d ($2000).w,fp5 */
+    code[n++] = 0xF200; code[n++] = 0x6280;                       /* fmove.l fp5,d0 */
+    code[n++] = 0xF203; code[n++] = 0x7800;                       /* fmove.b fp0,d3 */
+    code[n++] = 0xF204; code[n++] = 0x7000;                       /* fmove.w fp0,d4 */
+    code[n++] = 0xF227; code[n++] = 0x7800;                       /* fmove.b fp0,-(a7) */
+    code[n++] = 0xF22A; code[n++] = 0x6C02; code[n++] = 0x0008;   /* fmove.p fp0,(8,a2){#2} */
+    code[n++] = 0xF22A; code[n++] = 0x4D80; code[n++] = 0x0008;   /* fmove.p (8,a2),fp3 */
+    code[n++] = 0xF205; code[n++] = 0x6180;                       /* fmove.l fp3,d5 */
+    code[n++] = 0xF253; code[n++] = 0x000F;                       /* fst (a3) */
+    code[n++] = 0xF23C; code[n++] = 0x4A00;                       /* fmove.x #3.0,fp4 */
+    code[n++] = 0x4000; code[n++] = 0; code[n++] = 0xC000; code[n++] = 0; code[n++] = 0; code[n++] = 0;
+    code[n++] = 0xF206; code[n++] = 0x6200;                       /* fmove.l fp4,d6 */
+    code[n++] = 0xF238; code[n++] = 0x4300; code[n++] = 0x8000;   /* fmove.l ($8000).w,fp6: $FFFF8000 */
+    code[n++] = 0xF201; code[n++] = 0x6300;                       /* fmove.l fp6,d1 */
+    code[n++] = 0x7E2A;                                           /* moveq #42,d7 */
+    code[n++] = 0x4E72; code[n++] = 0x2700;                       /* stop #$2700 */
+    load(code, n);
+    wr32(0x02C, 0x0B00);                            /* line 1111: stop there */
+    wr16(0x0B00, 0x4E72);
+    wr16(0x0B02, 0x2700);
+    wr32(0x8000, 7);                                /* what abs.W $8000 read as $00008000 */
+    m68k_set_reg(M68K_REG_A0, 0x3000);
+    m68k_set_reg(M68K_REG_D1, 0x10);
+    m68k_set_reg(M68K_REG_A2, 0x3400);
+    m68k_set_reg(M68K_REG_A3, 0x3500);
+    m68k_set_reg(M68K_REG_D3, 0x12345600);
+    m68k_set_reg(M68K_REG_D4, 0xABCD0000);
+    m68k_execute(20000);
+    CHECK(reg(M68K_REG_PC) != 0xB04 && reg(M68K_REG_D7) == 42, "the FPU operands' program didn't run to its end (PC %x)",
+          reg(M68K_REG_PC));
+    CHECK(rd16(0x3014) == 0x4000 && rd32(0x3018) == 0xC0000000,
+          "FMOVE.X to (d8,An,Xn): %04x %08x at $3014, expected 3.0 (4000 C0000000)", rd16(0x3014), rd32(0x3018));
+    CHECK(reg(M68K_REG_D2) == 3, "FMOVE.X from (d8,An,Xn): %d, expected 3", reg(M68K_REG_D2));
+    CHECK(rd32(0x2000) == 0x40080000 && rd32(0x2004) == 0, "FMOVE.D to abs.W: %08x %08x, expected 3.0 (40080000 0)",
+          rd32(0x2000), rd32(0x2004));
+    CHECK(reg(M68K_REG_D0) == 3, "FMOVE.D from abs.W: %d, expected 3", reg(M68K_REG_D0));
+    CHECK(reg(M68K_REG_D3) == 0x12345603, "FMOVE.B to Dn: %08x, expected its low byte alone (12345603)",
+          reg(M68K_REG_D3));
+    CHECK(reg(M68K_REG_D4) == 0xABCD0003, "FMOVE.W to Dn: %08x, expected its low word alone (ABCD0003)",
+          reg(M68K_REG_D4));
+    CHECK(reg(M68K_REG_A7) == 0x8000 - 2 && ram[0x8000 - 2] == 3,
+          "FMOVE.B to -(A7): A7 %x, byte %d; expected A7 down by 2 and 3", reg(M68K_REG_A7), ram[0x8000 - 2]);
+    CHECK((rd32(0x3408) & 0xF) == 3 && reg(M68K_REG_D5) == 3,
+          "FMOVE.P to and from (d16,An): %08x %08x %08x, back %d", rd32(0x3408), rd32(0x340C), rd32(0x3410),
+          reg(M68K_REG_D5));
+    CHECK(ram[0x3500] == 0xFF, "FST (An): %02x, expected FF", ram[0x3500]);
+    CHECK(reg(M68K_REG_D6) == 3, "FMOVE.X #imm: %d, expected 3", reg(M68K_REG_D6));
+    CHECK(reg(M68K_REG_D1) == 0, "FMOVE.L from abs.W $8000: %d, read $00008000 (7), expected $FFFF8000 (0)",
+          reg(M68K_REG_D1));
+    m68k_set_fpu(1);
+}
+
 static void test_fmovem(void)
 {
     m68k_set_fpu(2);
@@ -903,6 +968,7 @@ int main(void)
     test_fpu_absent();
     test_fpu_save_restore();
     test_fmovem();
+    test_fpu_operand_modes();
 #ifdef M68K_68030
     test_movem_pd_writes(1);
 #else

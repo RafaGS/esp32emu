@@ -84,6 +84,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 33. `0033` a coprocessor other than the MMU or the FPU takes line 1111 on the 68020 and 68030.
 34. `0034` a 68030's CACR keeps its own bits (0-4, 8-13).
 35. `0035` FMOVEM: the address worked out once, the registers in their own order.
+36. `0036` the FPU's operands take every addressing mode the 68881/68882 do.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -225,6 +226,24 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   on the TT runs ping, MiNT-Net and TeraDesk since (esp32ste's host build).
   `test_fmovem()` (the 68020 and 68030 builds) fails 9 checks on the old
   code; every `make run-*` passes.
+- The FPU's operands (`m68kfpu.c`, 2026-12-17): each of the twelve read
+  and write helpers (byte, word, long, single, double, extended, packed)
+  had its own few addressing modes. `FMOVE.X FPn,(d8,An,Xn)` wrote nothing
+  ("WRITE_EA_FPE: unhandled mode 6": InShape's IS_SHADE on the Atari TT
+  sat on a busy pointer where Hatari printed its error), the double,
+  extended and long writes and the double and extended reads had no abs.W,
+  the integer reads took abs.W unsigned, a packed operand took only (An),
+  (An)+, -(An) and (d8,PC,Xn), FScc only Dn and (d16,An), FMOVE.B and
+  FMOVE.W to Dn replaced the whole register, and a byte by -(A7) or (A7)+
+  moved A7 by 1. Now `fpu_operand_ea()` works out a memory operand's
+  address for every format: (An), (An)+ and -(An) by the size (a byte's
+  by 2 on A7), (d16,An), (d8,An,Xn) with the 68020's full extension words,
+  abs.W sign-extended, abs.L, and for a source (d16,PC) and (d8,PC,Xn);
+  an extended immediate is read through the instruction stream (a packed
+  one still isn't taken). `test_fpu_operand_modes()` (the 68020 and 68030
+  builds) fails 12 checks on the old code; every `make run-*` passes; the
+  TT's 22-program survey, FPU-Check, Plasma 882 and System 7.5.5 on the
+  Mac II and LC III (their host builds) give the same pictures as before.
 - MOVE16 on the older CPUs (`m68k_in.c`, regenerated, 2026-12-16): the
   static table (`M68K_DYNAMIC_INSTR_TABLES` off) holds every CPU's
   handlers, each later CPU's own checking the CPU type itself, and MOVE16

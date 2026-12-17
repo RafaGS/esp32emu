@@ -391,69 +391,67 @@ static inline int TEST_CONDITION(int condition)
 	return r;
 }
 
+/* An FPU operand's address in memory (esp32emu, 2026-12-17): every memory
+ * mode the 68881/68882's general instructions take, the same for each
+ * format: (An), (An)+ and -(An) by the operand's size (a byte's by 2 on
+ * A7), (d16,An), (d8,An,Xn) and the 68020's full extension words, abs.W
+ * (sign-extended), abs.L, and for a source also (d16,PC) and (d8,PC,Xn).
+ * Each read and write helper had its own few modes before: FMOVE.X
+ * FPn,(d8,An,Xn) wrote nothing (InShape's IS_SHADE on the TT), abs.W wasn't
+ * sign-extended or was missing, a packed operand took three modes, FScc
+ * two. *ok is 0 for anything else: Dn, An and #imm are the callers'.
+ */
+static uint32 fpu_operand_ea(int mode, int reg, int bytes, int source, int *ok)
+{
+	*ok = 1;
+	switch (mode)
+	{
+		case 2:		// (An)
+			return REG_A[reg];
+		case 3:		// (An)+
+		{
+			uint32 ea = REG_A[reg];
+			REG_A[reg] += (bytes == 1 && reg == 7) ? 2 : bytes;
+			return ea;
+		}
+		case 4:		// -(An)
+			REG_A[reg] -= (bytes == 1 && reg == 7) ? 2 : bytes;
+			return REG_A[reg];
+		case 5:		// (d16, An)
+			return EA_AY_DI_32();
+		case 6:		// (d8, An, Xn), the full extension words
+			return EA_AY_IX_32();
+		case 7:
+			switch (reg)
+			{
+				case 0:	return EA_AW_32();		// (xxx).W
+				case 1:	return EA_AL_32();		// (xxx).L
+				case 2:	if (source) return EA_PCDI_32(); break;	// (d16, PC)
+				case 3:	if (source) return EA_PCIX_32(); break;	// (d8, PC, Xn)
+			}
+			break;
+	}
+	*ok = 0;
+	return 0;
+}
+
+#define FPU_IMMEDIATE(mode, reg)	((mode) == 7 && (reg) == 4)
+
 static uint8 READ_EA_8(int ea)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
-	{
-		case 0:		// Dn
-		{
-			return REG_D[reg];
-		}
-		case 2: 	// (An)
-		{
-			uint32 ea = REG_A[reg];
-			return m68ki_read_8(ea);
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = EA_AY_PI_8();
-			return m68ki_read_8(ea);
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea = EA_AY_PD_8();
-			return m68ki_read_8(ea);
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_8();
-			return m68ki_read_8(ea);
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_8();
-			return m68ki_read_8(ea);
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 0:		// (xxx).W
-				{
-					uint32 ea = (uint32)OPER_I_16();
-					return m68ki_read_8(ea);
-				}
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					return m68ki_read_8(ea);
-				}
-				case 4:		// #<data>
-				{
-					return  OPER_I_8();
-				}
-				default:	fatalerror("M68kFPU: READ_EA_8: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: READ_EA_8: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-	}
-
+	if (mode == 0)
+		return REG_D[reg];
+	if (FPU_IMMEDIATE(mode, reg))
+		return OPER_I_8();
+	addr = fpu_operand_ea(mode, reg, 1, 1, &ok);
+	if (ok)
+		return m68ki_read_8(addr);
+	fatalerror("M68kFPU: READ_EA_8: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
 	return 0;
 }
 
@@ -461,66 +459,17 @@ static uint16 READ_EA_16(int ea)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
-	{
-		case 0:		// Dn
-		{
-			return (uint16)(REG_D[reg]);
-		}
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			return m68ki_read_16(ea);
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = EA_AY_PI_16();
-			return m68ki_read_16(ea);
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea = EA_AY_PD_16();
-			return m68ki_read_16(ea);
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_16();
-			return m68ki_read_16(ea);
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_16();
-			return m68ki_read_16(ea);
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 0:		// (xxx).W
-				{
-					uint32 ea = (uint32)OPER_I_16();
-					return m68ki_read_16(ea);
-				}
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					return m68ki_read_16(ea);
-				}
-				case 4:		// #<data>
-				{
-					return OPER_I_16();
-				}
-
-				default:	fatalerror("M68kFPU: READ_EA_16: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: READ_EA_16: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-	}
-
+	if (mode == 0)
+		return (uint16)(REG_D[reg]);
+	if (FPU_IMMEDIATE(mode, reg))
+		return OPER_I_16();
+	addr = fpu_operand_ea(mode, reg, 2, 1, &ok);
+	if (ok)
+		return m68ki_read_16(addr);
+	fatalerror("M68kFPU: READ_EA_16: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
 	return 0;
 }
 
@@ -528,69 +477,17 @@ static uint32 READ_EA_32(int ea)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
-	{
-		case 0:		// Dn
-		{
-			return REG_D[reg];
-		}
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			return m68ki_read_32(ea);
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = EA_AY_PI_32();
-			return m68ki_read_32(ea);
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea = EA_AY_PD_32();
-			return m68ki_read_32(ea);
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_32();
-			return m68ki_read_32(ea);
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_32();
-			return m68ki_read_32(ea);
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 0:		// (xxx).W
-				{
-					uint32 ea = (uint32)OPER_I_16();
-					return m68ki_read_32(ea);
-				}
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					return m68ki_read_32(ea);
-				}
-				case 2:		// (d16, PC)
-				{
-					uint32 ea = EA_PCDI_32();
-					return m68ki_read_32(ea);
-				}
-				case 4:		// #<data>
-				{
-					return  OPER_I_32();
-				}
-				default:	fatalerror("M68kFPU: READ_EA_32: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: READ_EA_32: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-	}
+	if (mode == 0)
+		return REG_D[reg];
+	if (FPU_IMMEDIATE(mode, reg))
+		return OPER_I_32();
+	addr = fpu_operand_ea(mode, reg, 4, 1, &ok);
+	if (ok)
+		return m68ki_read_32(addr);
+	fatalerror("M68kFPU: READ_EA_32: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
 	return 0;
 }
 
@@ -598,216 +495,63 @@ static uint64 READ_EA_64(int ea)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
-	uint32 h1, h2;
+	int ok;
+	uint32 addr, h1, h2;
 
-	switch (mode)
+	if (FPU_IMMEDIATE(mode, reg))
 	{
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			h1 = m68ki_read_32(ea+0);
-			h2 = m68ki_read_32(ea+4);
-			return  (uint64)(h1) << 32 | (uint64)(h2);
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = REG_A[reg];
-			REG_A[reg] += 8;
-			h1 = m68ki_read_32(ea+0);
-			h2 = m68ki_read_32(ea+4);
-			return  (uint64)(h1) << 32 | (uint64)(h2);
-		}
-		case 4:		// -(An)
-		{
-			REG_A[reg] -= 8;
-			uint32 ea = REG_A[reg];
-			h1 = m68ki_read_32(ea+0);
-			h2 = m68ki_read_32(ea+4);
-			return  (uint64)(h1) << 32 | (uint64)(h2);
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_32();
-			h1 = m68ki_read_32(ea+0);
-			h2 = m68ki_read_32(ea+4);
-			return  (uint64)(h1) << 32 | (uint64)(h2);
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_16();
-			h1 = m68ki_read_32(ea+0);
-			h2 = m68ki_read_32(ea+4);
-			return  (uint64)(h1) << 32 | (uint64)(h2);
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					h1 = m68ki_read_32(ea+0);
-					h2 = m68ki_read_32(ea+4);
-					return  (uint64)(h1) << 32 | (uint64)(h2);
-				}
-				case 4:		// #<data>
-				{
-					h1 = OPER_I_32();
-					h2 = OPER_I_32();
-					return  (uint64)(h1) << 32 | (uint64)(h2);
-				}
-				case 2:		// (d16, PC)
-				{
-					uint32 ea = EA_PCDI_32();
-					h1 = m68ki_read_32(ea+0);
-					h2 = m68ki_read_32(ea+4);
-					return  (uint64)(h1) << 32 | (uint64)(h2);
-				}
-				default:	fatalerror("M68kFPU: READ_EA_64: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: READ_EA_64: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
+		h1 = OPER_I_32();
+		h2 = OPER_I_32();
+		return (uint64)(h1) << 32 | (uint64)(h2);
 	}
-
+	addr = fpu_operand_ea(mode, reg, 8, 1, &ok);
+	if (ok)
+	{
+		h1 = m68ki_read_32(addr+0);
+		h2 = m68ki_read_32(addr+4);
+		return (uint64)(h1) << 32 | (uint64)(h2);
+	}
+	fatalerror("M68kFPU: READ_EA_64: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
 	return 0;
 }
 
-
-static floatx80 READ_EA_FPE(int mode, int reg, uint32 di_mode_ea)
+static floatx80 READ_EA_FPE(int ea)
 {
+	int mode = (ea >> 3) & 0x7;
+	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 	floatx80 fpr = {0};
 
-	switch (mode)
+	if (FPU_IMMEDIATE(mode, reg))	// #<data>: the exponent word, a pad word, the mantissa
 	{
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			fpr = load_extended_float80(ea);
-			break;
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = REG_A[reg];
-			REG_A[reg] += 12;
-			fpr = load_extended_float80(ea);
-			break;
-		}
-		case 4:		// -(An)
-		{
-			REG_A[reg] -= 12;
-			uint32 ea = REG_A[reg];
-			fpr = load_extended_float80(ea);
-			break;
-		}
-      case 5:		// (d16, An)  (added by JFF)
-		{
-		  fpr = load_extended_float80(di_mode_ea);
-	  	break;
-		}
-	  case 6:		// (An) + (Xn) + d8
-		{
-		  uint32 ea = EA_AY_IX_16();
-		  fpr = load_extended_float80(ea);
-		  break;
-		}
-		case 7:	// extended modes
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).L
-					{
-						uint32 d1 = OPER_I_16();
-						uint32 d2 = OPER_I_16();
-						fpr = load_extended_float80((d1 << 16) | d2);
-					}
-					break;
-				case 2:	// (d16, PC)
-					{
-						uint32 ea = EA_PCDI_32();
-					 	fpr = load_extended_float80(ea);
-					}
-					break;
-
-				case 3:	// (d16,PC,Dx.w)
-					{
-						uint32 ea = EA_PCIX_32();
-						fpr = load_extended_float80(ea);
-					}
-					break;
-	      		case 4: // immediate (JFF)
-				{
-				  uint32 ea = REG_PC;
-				  fpr = load_extended_float80(ea);
-				  REG_PC += 12;
-				}
-				break;
-				default:
-					fatalerror("M68kFPU: READ_EA_FPE: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
-					break;
-			}
-		}
-		break;
-
-		default:	fatalerror("M68kFPU: READ_EA_FPE: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC); break;
+		uint32 d1, d2;
+		fpr.high = OPER_I_16();
+		OPER_I_16();
+		d1 = OPER_I_32();
+		d2 = OPER_I_32();
+		fpr.low = ((uint64)d1 << 32) | d2;
+		return fpr;
 	}
-
+	addr = fpu_operand_ea(mode, reg, 12, 1, &ok);
+	if (ok)
+		return load_extended_float80(addr);
+	fatalerror("M68kFPU: READ_EA_FPE: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
 	return fpr;
 }
 
 static floatx80 READ_EA_PACK(int ea)
 {
-	floatx80 fpr = {0};
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
+	floatx80 fpr = {0};
 
-	switch (mode)
-	{
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			fpr = load_pack_float80(ea);
-			break;
-		}
-
-		case 3:		// (An)+
-		{
-			uint32 ea = REG_A[reg];
-			REG_A[reg] += 12;
-			fpr = load_pack_float80(ea);
-			break;
-		}
-		case 4:		// -(An)
-		{
-			REG_A[reg] -= 12;
-			uint32 ea = REG_A[reg];
-			fpr = load_pack_float80(ea);
-			break;
-		}
-
-		case 7:	// extended modes
-		{
-			switch (reg)
-			{
-				case 3:	// (d16,PC,Dx.w)
-					{
-						uint32 ea = EA_PCIX_32();
-						fpr = load_pack_float80(ea);
-					}
-					break;
-
-				default:
-					fatalerror("M68kFPU: READ_EA_PACK: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
-					break;
-			}
-		}
-		break;
-
-		default:	fatalerror("M68kFPU: READ_EA_PACK: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC); break;
-	}
-
+	addr = fpu_operand_ea(mode, reg, 12, 1, &ok);
+	if (ok)
+		return load_pack_float80(addr);
+	fatalerror("M68kFPU: READ_EA_PACK: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
 	return fpr;
 }
 
@@ -815,390 +559,107 @@ static void WRITE_EA_8(int ea, uint8 data)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
+	if (mode == 0)		// Dn: its low byte
 	{
-		case 0:		// Dn
-		{
-			REG_D[reg] = data;
-			break;
-		}
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			m68ki_write_8(ea, data);
-			break;
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = EA_AY_PI_8();
-			m68ki_write_8(ea, data);
-			break;
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea = EA_AY_PD_8();
-			m68ki_write_8(ea, data);
-			break;
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_8();
-			m68ki_write_8(ea, data);
-			break;
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_8();
-			m68ki_write_8(ea, data);
-			break;
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).B
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					m68ki_write_8(ea, data);
-					break;
-				}
-				case 2:		// (d16, PC)
-				{
-					uint32 ea = EA_PCDI_16();
-					m68ki_write_8(ea, data);
-					break;
-				}
-				default:	fatalerror("M68kFPU: WRITE_EA_8: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: WRITE_EA_8: unhandled mode %d, reg %d, data %08X at %08X\n", mode, reg, data, REG_PC);
+		REG_D[reg] = (REG_D[reg] & 0xffffff00) | data;
+		return;
 	}
+	addr = fpu_operand_ea(mode, reg, 1, 0, &ok);
+	if (ok)
+		m68ki_write_8(addr, data);
+	else
+		fatalerror("M68kFPU: WRITE_EA_8: unhandled mode %d, reg %d, data %08X at %08X\n", mode, reg, data, REG_PC);
 }
 
 static void WRITE_EA_16(int ea, uint16 data)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
+	if (mode == 0)		// Dn: its low word
 	{
-		case 0:		// Dn
-		{
-			REG_D[reg] = data;
-			break;
-		}
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			m68ki_write_16(ea, data);
-			break;
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = EA_AY_PI_16();
-			m68ki_write_16(ea, data);
-			break;
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea = EA_AY_PD_16();
-			m68ki_write_16(ea, data);
-			break;
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_16();
-			m68ki_write_16(ea, data);
-			break;
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_16();
-			m68ki_write_16(ea, data);
-			break;
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).W
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					m68ki_write_16(ea, data);
-					break;
-				}
-				case 2:		// (d16, PC)
-				{
-					uint32 ea = EA_PCDI_16();
-					m68ki_write_16(ea, data);
-					break;
-				}
-				default:	fatalerror("M68kFPU: WRITE_EA_16: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: WRITE_EA_16: unhandled mode %d, reg %d, data %08X at %08X\n", mode, reg, data, REG_PC);
+		REG_D[reg] = (REG_D[reg] & 0xffff0000) | data;
+		return;
 	}
+	addr = fpu_operand_ea(mode, reg, 2, 0, &ok);
+	if (ok)
+		m68ki_write_16(addr, data);
+	else
+		fatalerror("M68kFPU: WRITE_EA_16: unhandled mode %d, reg %d, data %08X at %08X\n", mode, reg, data, REG_PC);
 }
 
 static void WRITE_EA_32(int ea, uint32 data)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
+	if (mode == 0)		// Dn
 	{
-		case 0:		// Dn
-		{
-			REG_D[reg] = data;
-			break;
-		}
-		case 1:		// An
-		{
-			REG_A[reg] = data;
-			break;
-		}
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			m68ki_write_32(ea, data);
-			break;
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea = EA_AY_PI_32();
-			m68ki_write_32(ea, data);
-			break;
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea = EA_AY_PD_32();
-			m68ki_write_32(ea, data);
-			break;
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_32();
-			m68ki_write_32(ea, data);
-			break;
-		}
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_32();
-			m68ki_write_32(ea, data);
-			break;
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					m68ki_write_32(ea, data);
-					break;
-				}
-				case 2:		// (d16, PC)
-				{
-					uint32 ea = EA_PCDI_32();
-					m68ki_write_32(ea, data);
-					break;
-				}
-				default:	fatalerror("M68kFPU: WRITE_EA_32: unhandled mode %d, reg %d at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: WRITE_EA_32: unhandled mode %d, reg %d, data %08X at %08X\n", mode, reg, data, REG_PC);
+		REG_D[reg] = data;
+		return;
 	}
+	if (mode == 1)		// An
+	{
+		REG_A[reg] = data;
+		return;
+	}
+	addr = fpu_operand_ea(mode, reg, 4, 0, &ok);
+	if (ok)
+		m68ki_write_32(addr, data);
+	else
+		fatalerror("M68kFPU: WRITE_EA_32: unhandled mode %d, reg %d, data %08X at %08X\n", mode, reg, data, REG_PC);
 }
 
 static void WRITE_EA_64(int ea, uint64 data)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
+	addr = fpu_operand_ea(mode, reg, 8, 0, &ok);
+	if (ok)
 	{
-		case 2:		// (An)
-		{
-			uint32 ea = REG_A[reg];
-			m68ki_write_32(ea, (uint32)(data >> 32));
-			m68ki_write_32(ea+4, (uint32)(data));
-			break;
-		}
-		case 3:		// (An)+
-		{
-			uint32 ea;
-			ea = REG_A[reg];
-			REG_A[reg] += 8;
-			m68ki_write_32(ea+0, (uint32)(data >> 32));
-			m68ki_write_32(ea+4, (uint32)(data));
-			break;
-		}
-		case 4:		// -(An)
-		{
-			uint32 ea;
-			REG_A[reg] -= 8;
-			ea = REG_A[reg];
-			m68ki_write_32(ea+0, (uint32)(data >> 32));
-			m68ki_write_32(ea+4, (uint32)(data));
-			break;
-		}
-		case 5:		// (d16, An)
-		{
-			uint32 ea = EA_AY_DI_32();
-			m68ki_write_32(ea+0, (uint32)(data >> 32));
-			m68ki_write_32(ea+4, (uint32)(data));
-			break;
-		}
-
-		case 6:		// (An) + (Xn) + d8
-		{
-			uint32 ea = EA_AY_IX_16();
-			m68ki_write_32(ea+0, (uint32)(data >> 32));
-			m68ki_write_32(ea+4, (uint32)(data));
-			break;
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					m68ki_write_32(ea+0, (uint32)(data >> 32));
-					m68ki_write_32(ea+4, (uint32)(data));
-					break;
-				}
-				case 2:		// (d16, PC)
-				{
-					uint32 ea = EA_PCDI_32();
-					m68ki_write_32(ea+0, (uint32)(data >> 32));
-					m68ki_write_32(ea+4, (uint32)(data));
-					break;
-				}
-				default:	fatalerror("M68kFPU: WRITE_EA_64: unhandled mode %d, data %08X%08X at %08X\n", mode, reg, (uint32)(data >> 32), (uint32)(data), REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: WRITE_EA_64: unhandled mode %d, reg %d, data %08X%08X at %08X\n", mode, reg, (uint32)(data >> 32), (uint32)(data), REG_PC);
+		m68ki_write_32(addr, (uint32)(data >> 32));
+		m68ki_write_32(addr+4, (uint32)(data));
 	}
+	else
+		fatalerror("M68kFPU: WRITE_EA_64: unhandled mode %d, reg %d, data %08X%08X at %08X\n", mode, reg, (uint32)(data >> 32), (uint32)(data), REG_PC);
 }
 
-static void WRITE_EA_FPE(int mode, int reg, floatx80 fpr, uint32 di_mode_ea)
+static void WRITE_EA_FPE(int ea, floatx80 fpr)
 {
+	int mode = (ea >> 3) & 0x7;
+	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-
-	switch (mode)
-	{
-		case 2:		// (An)
-		{
-			uint32 ea;
-			ea = REG_A[reg];
-			store_extended_float80(ea, fpr);
-			break;
-		}
-
-		case 3:		// (An)+
-		{
-			uint32 ea;
-			ea = REG_A[reg];
-			store_extended_float80(ea, fpr);
-			REG_A[reg] += 12;
-			break;
-		}
-
-		case 4:		// -(An)
-		{
-			uint32 ea;
-			REG_A[reg] -= 12;
-			ea = REG_A[reg];
-			store_extended_float80(ea, fpr);
-			break;
-		}
-    	  case 5:		// (d16, An)  (added by JFF)
-		{
-		  // EA_AY_DI_32() should not be done here because fmovem would increase
-		  // PC each time, reading incorrect displacement & advancing PC too much
-		  // uint32 ea = EA_AY_DI_32();
-		  store_extended_float80(di_mode_ea, fpr);
-	 	 break;
-
-		}
-		case 7:
-		{
-			switch (reg)
-			{
-				case 1:		// (xxx).L
-				{
-					uint32 d1 = OPER_I_16();
-					uint32 d2 = OPER_I_16();
-					uint32 ea = (d1 << 16) | d2;
-					store_extended_float80(ea, fpr);
-					break;
-				}
-
-				default:	fatalerror("M68kFPU: WRITE_EA_FPE: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
-			}
-			break;
-		}
-		default:	fatalerror("M68kFPU: WRITE_EA_FPE: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
-	}
+	addr = fpu_operand_ea(mode, reg, 12, 0, &ok);
+	if (ok)
+		store_extended_float80(addr, fpr);
+	else
+		fatalerror("M68kFPU: WRITE_EA_FPE: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
 }
 
 static void WRITE_EA_PACK(int ea, int k, floatx80 fpr)
 {
 	int mode = (ea >> 3) & 0x7;
 	int reg = (ea & 0x7);
+	int ok;
+	uint32 addr;
 
-	switch (mode)
-	{
-		case 2:		// (An)
-		{
-			uint32 ea;
-			ea = REG_A[reg];
-			store_pack_float80(ea, k, fpr);
-			break;
-		}
-
-		case 3:		// (An)+
-		{
-			uint32 ea;
-			ea = REG_A[reg];
-			store_pack_float80(ea, k, fpr);
-			REG_A[reg] += 12;
-			break;
-		}
-
-		case 4:		// -(An)
-		{
-			uint32 ea;
-			REG_A[reg] -= 12;
-			ea = REG_A[reg];
-			store_pack_float80(ea, k, fpr);
-			break;
-		}
-
-		case 7:
-		{
-			switch (reg)
-			{
-				default:	fatalerror("M68kFPU: WRITE_EA_PACK: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
-			}
-		}
-		break;
-		default:	fatalerror("M68kFPU: WRITE_EA_PACK: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
-	}
+	addr = fpu_operand_ea(mode, reg, 12, 0, &ok);
+	if (ok)
+		store_pack_float80(addr, k, fpr);
+	else
+		fatalerror("M68kFPU: WRITE_EA_PACK: unhandled mode %d, reg %d, at %08X\n", mode, reg, REG_PC);
 }
 
 static inline int is_inf(floatx80 reg) {
@@ -1339,11 +800,8 @@ static void fpgen_rm_reg(uint16 w2)
 			}
 			case 2:		// Extended-precision Real
 			{
-	  	    	int imode = (ea >> 3) & 0x7;
-	  	    	int reg = (ea & 0x7);
-		      	uint32 di_mode_ea = imode == 5 ? (REG_A[reg]+MAKE_INT_16(m68ki_read_imm_16())) : 0;
-		      	source = READ_EA_FPE(imode,reg,di_mode_ea);
-			  	break;
+				source = READ_EA_FPE(ea);
+				break;
 			}
 			case 3:		// Packed-decimal Real
 			{
@@ -1764,10 +1222,7 @@ static void fmove_reg_mem(uint16 w2)
 		}
 		case 2:		// Extended-precision Real
 		{
-		  	int mode = (ea >> 3) & 0x7;
-		  	int reg = (ea & 0x7);
-		  	uint32 di_mode_ea = mode == 5 ? (REG_A[reg]+MAKE_INT_16(m68ki_read_imm_16())) : 0;
-			WRITE_EA_FPE(mode, reg, REG_FP[src], di_mode_ea);
+			WRITE_EA_FPE(ea, REG_FP[src]);
 			break;
 		}
 		case 3:		// Packed-decimal Real with Static K-factor
@@ -1981,18 +1436,10 @@ static void fscc(void)
       REG_D[REG_IR & 7] = (REG_D[REG_IR & 7] & 0xFFFFFF00) | v;
       break;
     }
-    case 5: // (disp,Ax)
+  default:	// memory: every data alterable mode (esp32emu, 2026-12-17)
     {
-    int reg = REG_IR & 7;
-    uint32 ea = REG_A[reg]+MAKE_INT_16(m68ki_read_imm_16());
-    m68ki_write_8(ea,v);
-    break;
-    }
-    
-  default:
-    {
-      // unimplemented see fpu_uae.cpp around line 1300
-      fatalerror("040fpu0: fscc: mode %d not implemented at %08X\n", mode, REG_PC-4);
+      WRITE_EA_8(REG_IR & 0x3f, v);
+      break;
     }
     }
   if (FPU_6888X())
