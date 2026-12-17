@@ -7175,8 +7175,18 @@ M68KMAKE_OP(movem, 32, re, pd)
 		if(register_list & (1 << i))
 		{
 			ea -= 4;
-			m68ki_write_16(ea+2, REG_DA[15-i] & 0xFFFF );
-			m68ki_write_16(ea, (REG_DA[15-i] >> 16) & 0xFFFF );
+			/* (esp32emu: the 68030 and up write each long in one access,
+			 * as everywhere else (the Atari TT charges its memories by the
+			 * access); the 68000 two words, the low one first, and the
+			 * 68020 too, as before: esp32ami's translator does the same
+			 * for its 68EC020 and is checked against this) */
+			if(CPU_TYPE_IS_030_PLUS(CPU_TYPE))
+				m68ki_write_32(ea, REG_DA[15-i]);
+			else
+			{
+				m68ki_write_16(ea+2, REG_DA[15-i] & 0xFFFF );
+				m68ki_write_16(ea, (REG_DA[15-i] >> 16) & 0xFFFF );
+			}
 			count++;
 		}
 	AY = ea;

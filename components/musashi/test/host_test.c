@@ -71,6 +71,7 @@ unsigned int m68k_fetch_memory_32(unsigned int a)
 #endif
 unsigned int m68k_read_disassembler_16(unsigned int a) { return a < RAM_SIZE ? rd16(a) : 0; }
 unsigned int m68k_read_disassembler_32(unsigned int a) { return a < RAM_SIZE ? rd32(a) : 0; }
+static int writes16, writes32;      /* (counted for the MOVEM check) */
 void m68k_write_memory_8(unsigned int a, unsigned int v)
 {
     if (a >= BERR_BASE && a < BERR_BASE + 0x1000) { berr_writes++; m68k_bus_error(a, 1); }
@@ -78,12 +79,14 @@ void m68k_write_memory_8(unsigned int a, unsigned int v)
 }
 void m68k_write_memory_16(unsigned int a, unsigned int v)
 {
+    writes16++;
     if (a == IO_TIMESLICE) { m68k_end_timeslice(); return; }
     if (a >= BERR_BASE && a < BERR_BASE + 0x1000) { berr_writes++; m68k_bus_error(a, 1); }
     if (a < RAM_SIZE) wr16(a, v);
 }
 void m68k_write_memory_32(unsigned int a, unsigned int v)
 {
+    writes32++;
     if (a >= BERR_BASE && a < BERR_BASE + 0x1000) { berr_writes++; m68k_bus_error(a, 1); }
     if (a < RAM_SIZE) wr32(a, v);
 }
@@ -209,6 +212,30 @@ static void test_fetch_reads(void)
     CHECK(fetches >= 8, "%d fetches, expected the 9 words' (and the operand)", fetches);
 }
 #endif
+
+/* MOVEM.L to -(An): the 68000 (and the 68020, as before: esp32ami's
+ * translator for its 68EC020 matches it) writes each register as two
+ * words, the low one first, the 68030 a long at a time */
+static void test_movem_pd_writes(int cpu030)
+{
+    unsigned short code[] = {
+        0x48E0, 0xC000,                 /* movem.l d0-d1,-(a0) */
+        0x33FC, 0x0000, 0x00F0, 0x0000, /* move.w #0,$F00000: the slice's end */
+    };
+    load(code, sizeof(code) / 2);
+    m68k_set_reg(M68K_REG_A0, 0x3000);
+    m68k_set_reg(M68K_REG_D0, 0x11223344);
+    m68k_set_reg(M68K_REG_D1, 0x55667788);
+    writes16 = writes32 = 0;
+    m68k_execute(1000);
+    CHECK(rd32(0x2FF8) == 0x11223344 && rd32(0x2FFC) == 0x55667788 && reg(M68K_REG_A0) == 0x2FF8,
+          "movem.l: %08x %08x a0 %x", rd32(0x2FF8), rd32(0x2FFC), reg(M68K_REG_A0));
+    if (cpu030) {
+        CHECK(writes32 == 2 && writes16 == 1, "movem.l -(a0): %d long and %d word writes, expected 2 and 1", writes32, writes16);
+    } else {
+        CHECK(writes32 == 0 && writes16 == 5, "movem.l -(a0): %d long and %d word writes, expected 0 and 5", writes32, writes16);
+    }
+}
 
 static void test_bus_error(void)
 {
@@ -692,6 +719,11 @@ int main(void)
     test_trace(1);
     test_line_f_move16();
     test_fpu_save_restore();
+#ifdef M68K_68030
+    test_movem_pd_writes(1);
+#else
+    test_movem_pd_writes(0);
+#endif
 #ifdef M68K_FETCH_CALLBACKS
     test_fetch_reads();
 #endif
@@ -720,5 +752,6 @@ int main(void)
     test_divide_time();
     test_disassembler();
     test_self_modifying_code();
+    test_movem_pd_writes(0);
     return done();
 }

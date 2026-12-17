@@ -78,6 +78,7 @@ options on top of upstream; pico-mac uses it to run a Mac on an RP2040:
 27. `0027` `m68k_mmu_walking()`: the MMU's table walk as supervisor data.
 28. `0028` a 68882's FSAVE frames (`m68k_set_fpu(2)`).
 29. `0029` program-space reads through `m68k_fetch_memory_*()` (`M68K_FETCH_CALLBACKS`).
+30. `0030` MOVEM.L to -(An) a long at a time on the 68030 and up.
 
 `0004`-`0022` were written on 2026-12-01 from esp32emu's history, one per
 commit that changed `musashi/` (each names its commit; dated as it), the
@@ -104,6 +105,17 @@ fork at `b3144f1` with the patches applied, `git -C <esp32emu> diff
   run-030`'s second build): opcodes, extension words and a PC-relative
   operand through the fetch callbacks, an absolute one through the data
   ones (with the test planted wrong, all three checks fail).
+- MOVEM.L to -(An) on the 68030 and up (`m68k_in.c`, regenerated,
+  2026-12-17): each register went out as two word writes, the low one
+  first, as a 68000 does; a 68030 writes the long in one access, as every
+  other long write in Musashi already did. The Atari TT charges its
+  memories by the access, and GEMBench's RAM test (MOVEM.L to -(An) half
+  the time) took twice the writes there. The 68000 as before, and the
+  68020/68EC020 too (a real one writes longs as well, but esp32ami's
+  translator writes two words for its 68EC020 and its `jit_test` checks
+  it against this: with the 68020 included, 20 of its 8312 cases
+  differed). `test_movem_pd_writes()`: 2 long writes on the 68030, 4 word
+  writes on the 68000 and the 68020.
 - A 68882 (`m68kfpu.c`, `m68k_set_fpu(2)`, 2026-12-17): FSAVE wrote the
   68881's IDLE frame only ($1F18, 28 bytes), which is what programs size
   the chip by; the Atari TT has a 68882. With 2 FSAVE writes the 68882's
