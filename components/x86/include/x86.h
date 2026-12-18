@@ -215,7 +215,7 @@ struct x86 {
     /* EAX ECX EDX EBX ESP EBP ESI EDI; the 16-bit registers are the low
      * halves (X86_REG16()), the 8-bit ones see x86_reg8()
      */
-    union {
+    union x86_regs {
         uint32_t d[8];
         uint16_t w[16];
         uint8_t b[32];

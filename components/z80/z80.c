@@ -7,6 +7,11 @@
 #include "z80.h"
 #include "emudbg.h"
 
+/* Runs of case labels (GNU C's "case a ... b" isn't MSVC's): n to n + 3, 7, 15 */
+#define CASE4(n)    case (n): case (n) + 1: case (n) + 2: case (n) + 3
+#define CASE8(n)    CASE4(n): CASE4((n) + 4)
+#define CASE16(n)   CASE8(n): CASE8((n) + 8)
+
 z80_t z80;
 const uint8_t *volatile z80_dbg_map;
 uint8_t *z80_rd[Z80_BANKS];
@@ -850,8 +855,8 @@ static int exec_op(uint8_t op, z80_pair_t *xy, int idx)
     case 0x76:              /* HALT: NOPs until an interrupt */
         z80.halted = 1;
         break;
-    case 0x40 ... 0x75:
-    case 0x77 ... 0x7F: {
+    CASE16(0x40): CASE16(0x50): CASE16(0x60): CASE4(0x70): case 0x74: case 0x75:     /* 0x40-0x75 */
+    case 0x77: CASE8(0x78): {                                                       /* 0x77-0x7F */
         int dst = (op >> 3) & 7, src = op & 7;
         if (src == 6) {
             set_r(dst, &z80.hl, rd(ea(xy, idx)));       /* LD H,(IX+d) loads H */
@@ -863,7 +868,7 @@ static int exec_op(uint8_t op, z80_pair_t *xy, int idx)
         }
         break;
     }
-    case 0x80 ... 0xBF:
+    CASE16(0x80): CASE16(0x90): CASE16(0xA0): CASE16(0xB0):                         /* 0x80-0xBF */
         if ((op & 7) == 6) {
             v = rd(ea(xy, idx));
         } else {

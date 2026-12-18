@@ -964,18 +964,29 @@ static INLINE void coprocessor(arm2_t *c, run_t *r, uint32_t op, uint32_t pc)
  * i an immediate, r a register), the other conditions to their check
  * first, never (NV) to the next instruction
  */
-#define DP_PAIR(name, form)     &&dp_##name##_##form, &&dp_##name##_##form##_s
+/* (GCC and Clang: the labels' addresses, a computed goto; other compilers,
+ * MSVC's: each label's number and a switch that jumps to it, ARM2_SWITCH;
+ * -DARM2_FORCE_SWITCH takes that way anywhere: the host tests of it)
+ */
+#if defined(__GNUC__) && !defined(ARM2_FORCE_SWITCH)
+#define LBL(l)          &&l
+#define DISPATCH(i)     goto *ops[i]
+#else
+#define ARM2_SWITCH
+#define LBL(l)          L_##l
+#endif
+#define DP_PAIR(name, form)     LBL(dp_##name##_##form), LBL(dp_##name##_##form##_s)
 #define DP_ROW(form)    DP_PAIR(and, form), DP_PAIR(eor, form), DP_PAIR(sub, form), DP_PAIR(rsb, form), \
                         DP_PAIR(add, form), DP_PAIR(adc, form), DP_PAIR(sbc, form), DP_PAIR(rsc, form), \
                         DP_PAIR(tst, form), DP_PAIR(teq, form), DP_PAIR(cmp, form), DP_PAIR(cmn, form), \
                         DP_PAIR(orr, form), DP_PAIR(mov, form), DP_PAIR(bic, form), DP_PAIR(mvn, form)
-#define ST_8(form)      &&str_##form, &&ldr_##form, &&str_##form, &&ldr_##form, \
-                        &&strb_##form, &&ldrb_##form, &&strb_##form, &&ldrb_##form
+#define ST_8(form)      LBL(str_##form), LBL(ldr_##form), LBL(str_##form), LBL(ldr_##form), \
+                        LBL(strb_##form), LBL(ldrb_##form), LBL(strb_##form), LBL(ldrb_##form)
 /* P=1, W=0: fixed pre-indexing without base writeback. */
-#define ST_PRE_8(form)  &&str_##form##_pre, &&ldr_##form##_pre, &&str_##form, &&ldr_##form, \
-                        &&strb_##form##_pre, &&ldrb_##form##_pre, &&strb_##form, &&ldrb_##form
+#define ST_PRE_8(form)  LBL(str_##form##_pre), LBL(ldr_##form##_pre), LBL(str_##form), LBL(ldr_##form), \
+                        LBL(strb_##form##_pre), LBL(ldrb_##form##_pre), LBL(strb_##form), LBL(ldrb_##form)
 #define ST_ROW(form)    ST_8(form), ST_8(form), ST_PRE_8(form), ST_PRE_8(form)
-#define X2(l)           &&l, &&l
+#define X2(l)           LBL(l), LBL(l)
 #define X4(l)           X2(l), X2(l)
 #define X8(l)           X4(l), X4(l)
 #define X16(l)          X8(l), X8(l)
@@ -985,6 +996,29 @@ static INLINE void coprocessor(arm2_t *c, run_t *r, uint32_t op, uint32_t pc)
 #define BLK_ROW        X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), \
                         X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), \
                         X2(stm_ldm), X2(stm_ldm), X2(stm_ldm), X2(stm_ldm)
+
+#ifdef ARM2_SWITCH
+/* Every label the table names (X(label) for each) */
+#define DP_LABELS(X, name)  X(dp_##name##_r) X(dp_##name##_r_s) X(dp_##name##_i) X(dp_##name##_i_s)
+#define ST_LABELS(X, name)  X(name##_i) X(name##_r) X(name##_i_pre) X(name##_r_pre)
+#define TABLE_LABELS(X)                                                                         \
+    DP_LABELS(X, and) DP_LABELS(X, eor) DP_LABELS(X, sub) DP_LABELS(X, rsb)                       \
+    DP_LABELS(X, add) DP_LABELS(X, adc) DP_LABELS(X, sbc) DP_LABELS(X, rsc)                       \
+    DP_LABELS(X, tst) DP_LABELS(X, teq) DP_LABELS(X, cmp) DP_LABELS(X, cmn)                       \
+    DP_LABELS(X, orr) DP_LABELS(X, mov) DP_LABELS(X, bic) DP_LABELS(X, mvn)                       \
+    ST_LABELS(X, str) ST_LABELS(X, ldr) ST_LABELS(X, strb) ST_LABELS(X, ldrb)                     \
+    X(cond) X(cond_b) X(cond_bl) X(stm_ldm) X(b) X(bl) X(cop) X(swi) X(next)
+#define LABEL_NUMBER(l)     L_##l,
+enum { TABLE_LABELS(LABEL_NUMBER) L_COUNT };
+#define LABEL_CASE(l)       case L_##l: goto l;
+#define DISPATCH(i)                                                             \
+    do {                                                                        \
+        switch (ops[i]) {                                                       \
+        TABLE_LABELS(LABEL_CASE)                                                \
+        default: goto undefined;                                                \
+        }                                                                       \
+    } while (0)
+#endif
 
 #ifdef ARM2_HOST_HOOK
 void arm2_host_hook(arm2_t *c);         /* host builds: tracing */
@@ -1015,7 +1049,7 @@ void arm2_host_hook(arm2_t *c);         /* host builds: tracing */
         HOST_HOOK();                                                            \
         r->pc = pc + 4;                                                         \
         insns++;                                                                \
-        goto *ops[op >> 20];                                                    \
+        DISPATCH(op >> 20);                                                     \
     } while (0)
 
 /* The instruction's address, in the instructions: from the next one's
@@ -1062,7 +1096,11 @@ void arm2_host_hook(arm2_t *c);         /* host builds: tracing */
 
 int32_t ARM2_HOT arm2_run(arm2_t *c, int32_t ticks)
 {
+#ifdef ARM2_SWITCH
+    static const uint8_t ops[4096] = {
+#else
     static const void *const ops[4096] = {
+#endif
         COND_ROW, COND_ROW, COND_ROW, COND_ROW, COND_ROW, COND_ROW, COND_ROW,   /* EQ-VC */
         COND_ROW, COND_ROW, COND_ROW, COND_ROW, COND_ROW, COND_ROW, COND_ROW,   /* HI-LE */
         DP_ROW(r), DP_ROW(i),                   /* E00-E3F data processing (and multiplies) */
@@ -1123,13 +1161,13 @@ slow:
 decoded: __attribute__((unused));       /* the debugger's way back in */
     r->pc = pc + 4;
     insns++;
-    goto *ops[op >> 20];
+    DISPATCH(op >> 20);
 
 cond:
     if (!COND_PASSES()) {
         goto next;
     }
-    goto *ops[0xE00 | ((op >> 20) & 0xFF)];
+    DISPATCH(0xE00 | ((op >> 20) & 0xFF));
 
 #if EMUDBG_ENABLED
 debug:

@@ -24,12 +24,44 @@
 #ifdef ESP_PLATFORM
 #include "lwip/sockets.h"
 #include <sys/poll.h>
+#elif defined(_WIN32)
+/* Winsock (sdlemu's Windows builds; its runtime has called WSAStartup): a
+ * socket kept in an int as on the others (Windows' handles fit 32 bits)
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#define poll WSAPoll
+typedef ULONG nfds_t;
+#define SHUT_WR SD_SEND
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#endif
+
+/* A socket's close and its last error (Winsock's own on Windows: no errno,
+ * a would-block connect is WSAEWOULDBLOCK)
+ */
+#ifdef _WIN32
+static void sock_close(int fd)
+{
+    closesocket((SOCKET)fd);
+}
+
+static int sock_errno(void)
+{
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK ? EWOULDBLOCK : e == WSAEINPROGRESS ? EINPROGRESS : e == WSAEINTR ? EINTR : EIO;
+}
+#define SOCK_IN_PROGRESS(e) ((e) == EINPROGRESS || (e) == EWOULDBLOCK)
+#else
+#define sock_close close
+#define sock_errno() errno
+#define SOCK_IN_PROGRESS(e) ((e) == EINPROGRESS)
 #endif
 
 #ifndef MSG_NOSIGNAL
@@ -162,8 +194,13 @@ static uint32_t sum_pseudo(uint32_t src, uint32_t dst, int proto, int len)
 
 static void set_nonblock(int fd)
 {
+#ifdef _WIN32
+    u_long on = 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &on);
+#else
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
 }
 
 /* A TCP socket of the host's: no Nagle (the guest's own TCP already
@@ -173,7 +210,7 @@ static void tcp_socket_opts(int fd)
 {
     int one = 1;
     set_nonblock(fd);
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof(one));
 }
 
 static void sockaddr_of(struct sockaddr_in *sa, uint32_t addr, uint16_t port)
@@ -570,7 +607,7 @@ static udp_t *udp_flow(usernet_t *u, uint16_t gport, uint32_t raddr, uint16_t rp
     struct sockaddr_in sa;
     sockaddr_of(&sa, host, rport);
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        close(fd);
+        sock_close(fd);
         return NULL;
     }
     free_one->used = true;
@@ -584,7 +621,7 @@ static udp_t *udp_flow(usernet_t *u, uint16_t gport, uint32_t raddr, uint16_t rp
 
 static void udp_close(usernet_t *u, udp_t *f)
 {
-    close(f->fd);
+    sock_close(f->fd);
     f->used = false;
     u->st.udp_open--;
 }
@@ -613,7 +650,7 @@ static void udp_in(usernet_t *u, uint32_t src, uint32_t dst, const uint8_t *p, i
         return;
     }
     f->last = u->now;
-    send(f->fd, p + 8, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+    send(f->fd, (const void *)(p + 8), (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
 /* ---- TCP ---- */
@@ -668,7 +705,7 @@ static void tcp_reset_reply(usernet_t *u, uint32_t src, uint16_t sport, uint32_t
 static void tcp_free(usernet_t *u, tcp_t *c)
 {
     if (c->fd >= 0) {
-        close(c->fd);
+        sock_close(c->fd);
     }
     free(c->buf);
     if (c->state != T_FREE) {
@@ -682,7 +719,7 @@ static void tcp_free(usernet_t *u, tcp_t *c)
 static void tcp_done(usernet_t *u, tcp_t *c)
 {
     if (c->fd >= 0) {
-        close(c->fd);
+        sock_close(c->fd);
         c->fd = -1;
     }
     free(c->buf);
@@ -913,7 +950,7 @@ static void tcp_in(usernet_t *u, uint32_t src, uint32_t dst, const uint8_t *p, i
         struct sockaddr_in sa;
         sockaddr_of(&sa, host, dport);
         int r = connect(c->fd, (struct sockaddr *)&sa, sizeof(sa));
-        if (r < 0 && errno != EINPROGRESS) {
+        if (r < 0 && !SOCK_IN_PROGRESS(sock_errno())) {
             tcp_abort(u, c);                            /* (SYN_RCVD still: the reset carries an ACK) */
             return;
         }
@@ -980,8 +1017,8 @@ static void tcp_in(usernet_t *u, uint32_t src, uint32_t dst, const uint8_t *p, i
     if (n > 0) {
         ack_now = true;
         if (seq == c->rcv_nxt && !c->guest_fin && c->fd >= 0) {
-            ssize_t w = send(c->fd, data, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            ssize_t w = send(c->fd, (const void *)data, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (w < 0 && sock_errno() != EAGAIN && sock_errno() != EWOULDBLOCK) {
                 tcp_abort(u, c);
                 return;
             }
@@ -1253,7 +1290,7 @@ void usernet_poll(usernet_t *u, uint32_t now_ms)
                 }
                 tcp_t *c = tcp_new(u);
                 if (!c) {
-                    close(fd);
+                    sock_close(fd);
                     continue;
                 }
                 tcp_socket_opts(fd);
@@ -1273,7 +1310,7 @@ void usernet_poll(usernet_t *u, uint32_t now_ms)
                 udp_t *f = who[i];
                 uint8_t b[USERNET_FRAME_MAX];
                 for (int k = 0; k < 16; k++) {
-                    ssize_t r = recv(f->fd, b, sizeof(b) - 14 - 20 - 8, MSG_DONTWAIT);
+                    ssize_t r = recv(f->fd, (void *)b, sizeof(b) - 14 - 20 - 8, MSG_DONTWAIT);
                     if (r < 0) {
                         break;
                     }
@@ -1285,7 +1322,7 @@ void usernet_poll(usernet_t *u, uint32_t now_ms)
                 if (c->state == T_CONNECTING) {
                     int err = 0;
                     socklen_t el = sizeof(err);
-                    getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &el);
+                    getsockopt(c->fd, SOL_SOCKET, SO_ERROR, (void *)&err, &el);
                     if (err) {
                         c->state = T_SYN_RCVD;          /* (so the reset carries an ACK) */
                         tcp_abort(u, c);
@@ -1296,12 +1333,12 @@ void usernet_poll(usernet_t *u, uint32_t now_ms)
                     tcp_out(u, c, F_SYN | F_ACK, c->iss, NULL, 0);
                     timer_start(u, c);
                 } else if (c->state == T_ESTABLISHED) {
-                    ssize_t r = recv(c->fd, c->buf + c->buf_len, TCP_BUF - c->buf_len, MSG_DONTWAIT);
+                    ssize_t r = recv(c->fd, (void *)(c->buf + c->buf_len), TCP_BUF - c->buf_len, MSG_DONTWAIT);
                     if (r > 0) {
                         c->buf_len += (uint32_t)r;
                     } else if (r == 0) {
                         c->host_eof = true;
-                    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    } else if (sock_errno() != EAGAIN && sock_errno() != EWOULDBLOCK) {
                         tcp_abort(u, c);
                         continue;
                     }
@@ -1336,6 +1373,23 @@ static uint32_t resolv_conf(void)
 {
 #ifdef ESP_PLATFORM
     return 0;
+#elif defined(_WIN32)
+    /* Windows: its first DNS server, from the IP helper */
+    ULONG size = 0;
+    uint32_t a = 0;
+    if (GetNetworkParams(NULL, &size) != ERROR_BUFFER_OVERFLOW) {
+        return 0;
+    }
+    FIXED_INFO *info = malloc(size);
+    if (info && GetNetworkParams(info, &size) == NO_ERROR) {
+        unsigned b[4];
+        if (sscanf(info->DnsServerList.IpAddress.String, "%u.%u.%u.%u", &b[0], &b[1], &b[2], &b[3]) == 4 &&
+            b[0] < 256 && b[1] < 256 && b[2] < 256 && b[3] < 256) {
+            a = b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+        }
+    }
+    free(info);
+    return a;
 #else
     FILE *f = fopen("/etc/resolv.conf", "r");
     if (!f) {
@@ -1383,12 +1437,12 @@ usernet_t *usernet_new(const usernet_config_t *cfg)
         int one = 1;
         struct sockaddr_in sa;
         sockaddr_of(&sa, cfg->loopback_only ? 0x7F000001u : 0, cfg->fwd[i].host_port);
-        if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
+        if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const void *)&one, sizeof(one)) < 0 ||
             bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 4) < 0) {
-            logf_(u, "usernet: port %u for the guest's %u: %s", cfg->fwd[i].host_port, cfg->fwd[i].guest_port,
-                  strerror(errno));
+            logf_(u, "usernet: port %u for the guest's %u: error %d", cfg->fwd[i].host_port, cfg->fwd[i].guest_port,
+                  sock_errno());
             if (fd >= 0) {
-                close(fd);
+                sock_close(fd);
             }
             continue;
         }
@@ -1415,7 +1469,7 @@ void usernet_free(usernet_t *u)
     }
     for (int i = 0; i < USERNET_FORWARDS; i++) {
         if (u->listen_fd[i] >= 0) {
-            close(u->listen_fd[i]);
+            sock_close(u->listen_fd[i]);
         }
     }
     free(u);
