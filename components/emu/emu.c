@@ -53,6 +53,14 @@ static volatile uint32_t s_frames;      /* written by the emulation task only */
 static volatile bool s_pause_request;
 static volatile bool s_paused;
 static volatile bool s_present_on = true;
+/* The presenter in a round (its rows made, its strips or rows put to the
+ * panel) and the console's screen dump holding it off; both read and
+ * written in sequential consistency: the presenter sets busy and then
+ * looks at s_present_on and s_present_held, the others change those and
+ * then look at busy, so one side always sees the other (present_quiet())
+ */
+static volatile bool s_present_busy;
+static volatile int s_present_held;
 static TaskHandle_t s_present_task;     /* woken after each frame (line keys) */
 static bool s_started;                  /* the emulation task runs */
 static volatile bool s_supervising;     /* the supervisor reads the touch (the machine runs) */
@@ -167,19 +175,52 @@ static void emulation_task(void *arg)
 }
 
 /* Stop the emulation task between frames (and the presenter) */
+/* Until the presenter has finished the round it may be in. A round goes
+ * on after s_present_on falls, and the setup screen's task (priority 6 on
+ * core 0) preempted the presenter's (5, core 0) in the middle of one: once
+ * the screen was drawn and LVGL waited, the presenter put its round's
+ * remaining strips over it, the machine's picture from that strip down
+ * left on the setup screen until something there was drawn again
+ * (2026-12-17, esp32ami on the Tab5: rows 208-688 of Workbench's window).
+ * At most half a second (a round takes ~30 ms; a stuck one shouldn't hang
+ * the pause)
+ */
+static void present_quiet(void)
+{
+    for (int i = 0; i < 500 && __atomic_load_n(&s_present_busy, __ATOMIC_SEQ_CST); i++) {
+        vTaskDelay(1);
+    }
+}
+
 static void pause(void)
 {
-    s_present_on = false;
+    __atomic_store_n(&s_present_on, false, __ATOMIC_SEQ_CST);
     s_pause_request = true;
     emudbg_suspend();           /* out of a debugger stop: on to the frame's end */
     while (!s_paused) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    present_quiet();
+}
+
+/* The console's screen dump: no presenter round while it renders the
+ * machine's lines itself (a machine's render_line() isn't made for two
+ * tasks at once: esp32ami's keeps the last line it drew for the next
+ * call). Afterwards the presenter draws everything again
+ */
+void emu_present_hold(bool hold)
+{
+    if (hold) {
+        __atomic_add_fetch(&s_present_held, 1, __ATOMIC_SEQ_CST);
+        present_quiet();
+    } else {
+        __atomic_sub_fetch(&s_present_held, 1, __ATOMIC_SEQ_CST);
+    }
 }
 
 static void resume(void)
 {
-    s_present_on = true;
+    __atomic_store_n(&s_present_on, true, __ATOMIC_SEQ_CST);
     s_pause_request = false;
     emudbg_resume();
 }
@@ -646,12 +687,14 @@ static PRESENT_HOT void present_task(void *arg)
     bool redraw = true, clear = false;
 
     for (;;) {
+        __atomic_store_n(&s_present_busy, false, __ATOMIC_SEQ_CST);     /* (out of a round: see present_quiet()) */
         if (keys != NULL) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(PRESENT_MS));
         } else {
             vTaskDelay(pdMS_TO_TICKS(PRESENT_MS));
         }
-        if (!s_present_on) {
+        __atomic_store_n(&s_present_busy, true, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&s_present_on, __ATOMIC_SEQ_CST) || __atomic_load_n(&s_present_held, __ATOMIC_SEQ_CST)) {
             last_signature = 0;     /* redraw everything afterwards */
             redraw = true;
             continue;

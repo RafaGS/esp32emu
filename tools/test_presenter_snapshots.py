@@ -40,6 +40,7 @@ static size_t dma_free;             /* internal DMA RAM: room for that strip or 
 static size_t heap_caps_get_free_size(int caps) { return dma_free; }
 static const char *TAG = "emu";
 #define ESP_LOGI(tag, ...) ((void)(tag))
+#define ESP_LOGW(tag, ...) ((void)(tag))
 #if BUDGET_TEST
 #define PRESENT_ROWS_PER_S 4        /* the first round's rows: 1-4 s */
 #endif
@@ -50,6 +51,9 @@ typedef struct {
 static emu_screen_t cfg;
 static int frame, reads, dynamic, allocated, frames_max;
 static bool s_present_on = true;
+static bool s_present_busy;         /* (emu.c's: the presenter in a round) */
+static int s_present_held;
+static uint16_t *s_strip0;          /* (emu.c's: the first strip, from power-on) */
 /* The keyed cases: each line's picture from its version (and hidden, a
  * change its key doesn't see), the signature bumped with every change */
 static int schedule, bumped, version[16], hidden[16];

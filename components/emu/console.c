@@ -195,6 +195,13 @@ static void dump_screen(bool lcd)
         return;
     }
 
+    /* The machine's lines rendered here, not by the presenter meanwhile
+     * (render_line() isn't for two tasks at once); the panel's read back
+     * as the presenter left it
+     */
+    if (!lcd) {
+        emu_present_hold(true);
+    }
     /* stdout stays locked so log lines from other tasks wait meanwhile */
     fflush(stdout);
     flockfile(stdout);
@@ -226,6 +233,9 @@ static void dump_screen(bool lcd)
     }
     console_write("EMUSCREEN END\n", 14);
     funlockfile(stdout);
+    if (!lcd) {
+        emu_present_hold(false);
+    }
     free(buf);
     free(text);
 }

@@ -13,6 +13,7 @@ const char *emu_message(void);          /* why the machine didn't start, "" if i
 bool emu_started(void);
 int emu_view_width(void);               /* the machine's picture width on this panel */
 const char *emu_reset_reason(void);     /* why the chip last restarted: "power-on", "panic", ... */
+void emu_present_hold(bool hold);       /* the console's dump: no presenter round meanwhile (nests) */
 
 /* setup_ui.c */
 #define EMU_UI_MAX_CHOICES  6

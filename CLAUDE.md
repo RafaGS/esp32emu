@@ -702,6 +702,31 @@ boards send none of them and their page reads as before.
   pictures with the 68030 7% faster than before. Count a change's PSRAM
   traffic, and measure the picture too (pictures a second, the pointer's
   delay), not only the emulation's speed.
+- **A pause must wait for the presenter's round, not only for the
+  emulation** (2026-12-17, esp32ami on the Tab5): `pause()` cleared
+  `s_present_on` and waited for the emulation task, but a presenter
+  round already under way went on. The setup screen's task (priority 6,
+  core 0) preempted the presenter (5, core 0) in the middle of one, drew
+  the screen, and while LVGL waited the presenter put the round's
+  remaining strips on the panel: the machine's picture from that strip
+  down (rows 208-688 of Workbench's window, from an 8-row strip's
+  start) stayed over the setup screen until LVGL drew there again. A
+  console screenshot (`s`) of the running machine, then an `R` restart
+  and a corner hold 15 s later brought it on 4 times in 6; without the
+  screenshot 0 in 8 (why the screenshot mattered wasn't settled: its
+  `render_line()` calls ran on the console's task beside the
+  presenter's). Now the presenter marks its
+  rounds (`s_present_busy`, sequentially consistent with `s_present_on`
+  and `s_present_held`) and `pause()` waits for the round to end
+  (`present_quiet()`, half a second at most); the console's `s` holds the
+  presenter off while it renders the machine's lines itself
+  (`emu_present_hold()`: a `render_line()` isn't for two tasks at once,
+  esp32ami's keeps the last line it drew) and the presenter draws
+  everything again afterwards. After it: 0 in 8 with the screenshot, 0 in
+  2 without, a reset and corner hold clean, the A1200 at 100% (core 1
+  21%). `tools/test_presenter_snapshots.py` had stopped compiling at
+  f573743 (`s_strip0`, `ESP_LOGW` undeclared in its stubs): it builds and
+  passes again (648 + 216 cases).
 - **No `esp_partition_read()` of big blocks while the LCD runs**: it turns
   the caches off for the whole read. Memory-map partitions instead.
 - **LVGL is pinned to 9.4** (`idf_component.yml`): the version both boards

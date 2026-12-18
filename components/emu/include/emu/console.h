@@ -3,7 +3,8 @@
 /*
  * Line commands on the serial console (tools/emu_console.py):
  *
- *   s                  dump the machine's screen (RGB565, base64)
+ *   s                  dump the machine's screen (RGB565, base64; the presenter
+ *                      held off meanwhile: the lines rendered here)
  *   L                  dump the whole panel as shown (landscape: 1024x600, 1280x720)
  *   r                  cold reset
  *   F <drive> [name]   insert <name> from the disk folder into drive 0, 1, ...;
