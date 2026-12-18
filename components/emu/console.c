@@ -165,6 +165,15 @@ static uint16_t *s_lcd_fb;
  */
 #define DUMP_ROWS   12
 
+/* A machine's line is drawn into a line of its own and the mode's width of
+ * it taken: a machine whose mode changes on its own task between
+ * screen_mode() and render_line() (the ST's resolution, the C128's 40/80
+ * key) draws a line of the new width, and drawn straight into buf the last
+ * row of every DUMP_ROWS overran it. No machine draws a wider line (the
+ * presenter takes 1536 pixels at most).
+ */
+#define DUMP_LINE   2048
+
 static void dump_screen(bool lcd)
 {
     const emu_machine_t *m = emu_machine();
@@ -188,10 +197,13 @@ static void dump_screen(bool lcd)
     size_t chunk = row_bytes * DUMP_ROWS;
     uint16_t *buf = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM);
     char *text = heap_caps_malloc(chunk / 96 * 130 + 160, MALLOC_CAP_SPIRAM);
-    if (buf == NULL || text == NULL) {
+    int line_w = mode.width > DUMP_LINE ? mode.width : DUMP_LINE;
+    uint16_t *line = lcd ? NULL : heap_caps_malloc(line_w * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (buf == NULL || text == NULL || (!lcd && line == NULL)) {
         emu_console_printf("EMUSCREEN ERROR\n");
         free(buf);
         free(text);
+        free(line);
         return;
     }
 
@@ -214,11 +226,13 @@ static void dump_screen(bool lcd)
         }
         for (int r = 0; r < rows; r++) {
             uint16_t *row = buf + r * mode.width;
+            const uint16_t *from = row;
             if (!lcd) {
-                m->render_line(y + r, row);
+                m->render_line(y + r, line);
+                from = line;
             }
             for (int x = 0; x < mode.width; x++) {
-                row[x] = __builtin_bswap16(row[x]);
+                row[x] = __builtin_bswap16(from[x]);
             }
         }
         size_t bytes = rows * row_bytes;
@@ -238,6 +252,7 @@ static void dump_screen(bool lcd)
     }
     free(buf);
     free(text);
+    free(line);
 }
 
 /* Machine state for debugging */

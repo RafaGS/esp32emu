@@ -93,7 +93,7 @@ static int s_failures, s_checks;
                               printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static int s_id;
-static char s_reply[20000];
+static char s_reply[70000];             /* (a screen answer: 44 KB as base64) */
 static char *s_held[8];                 /* events that came before an answer */
 static int s_held_count;
 
@@ -417,6 +417,78 @@ static void testz80(void)
     pthread_join(th, NULL);
 }
 
+/* ---- screen: a line wider than the width given ----
+ *
+ * A machine whose mode changes on its own thread between the debugger's
+ * screen() and render_line() (the ST's resolution, the C128's 40/80 key)
+ * draws a line of the new width: the answer must keep to its buffer (run
+ * with -fsanitize=address: the last line drawn in place overran it) and
+ * carry each line's first <width> pixels.
+ */
+#define SCR_W       320
+#define SCR_DRAWN   640
+
+static void scr_size(int *w, int *h) { *w = SCR_W; *h = 200; }
+
+static uint16_t scr_pixel(int y, int x) { return (uint16_t)((y & 63) << 10 | x); }
+
+static void scr_line(int y, uint16_t *dst)
+{
+    for (int x = 0; x < SCR_DRAWN; x++) {
+        dst[x] = scr_pixel(y, x);
+    }
+}
+
+static const emudbg_machine_t s_mscr = { .name = "test screen", .cpus = s_dcpu6502, .cpu_count = 1,
+                                         .reset = reset6502, .screen = scr_size, .render_line = scr_line };
+
+static int b64(char c)
+{
+    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 :
+           c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+static void testscreen(void)
+{
+    emudbg_set_machine(&s_mscr);
+    const char *r = cmd("screen 0 200");
+    int count = 0;
+    const char *c = strstr(r, "\"count\":");
+    if (c) {
+        count = atoi(c + 8);
+    }
+    /* as many lines as its 44 KB hold */
+    CHECK(strstr(r, "\"width\":320") && count == 44 * 1024 / (SCR_W * 2), "screen: %.120s", r);
+    static uint8_t bytes[44 * 1024];
+    size_t n = 0;
+    const char *d = strstr(r, "\"data\":\"");
+    if (d) {
+        uint32_t acc = 0;
+        int bits = 0;
+        for (d += 8; *d && *d != '"' && n < sizeof(bytes); d++) {
+            int v = b64(*d);
+            if (v < 0) {
+                continue;
+            }
+            acc = acc << 6 | (uint32_t)v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                bytes[n++] = (uint8_t)(acc >> bits);
+            }
+        }
+    }
+    CHECK(n == (size_t)count * SCR_W * 2, "screen: %zu bytes for %d lines", n, count);
+    int wrong = 0;
+    for (int y = 0; y < count && (size_t)(y + 1) * SCR_W * 2 <= n; y++) {
+        for (int x = 0; x < SCR_W; x++) {
+            const uint8_t *p = bytes + ((size_t)y * SCR_W + x) * 2;
+            wrong += (uint16_t)(p[0] | p[1] << 8) != scr_pixel(y, x);
+        }
+    }
+    CHECK(wrong == 0, "screen: %d pixels not the lines' first %d", wrong, SCR_W);
+}
+
 int main(void)
 {
     pthread_mutexattr_t attr;
@@ -425,6 +497,7 @@ int main(void)
     pthread_mutex_init(&s_lock, &attr);
     test6502();
     testz80();
+    testscreen();
     printf("%d checks, %d failed\n", s_checks, s_failures);
     return s_failures != 0;
 }

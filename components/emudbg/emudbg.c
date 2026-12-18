@@ -24,6 +24,7 @@
 #define MAX_DISASM      64              /* instructions per disasm command */
 #define OUT_SIZE        (64 * 1024)     /* an answer (screen rows) */
 #define SCREEN_BYTES    (44 * 1024)     /* RGB565 per screen answer */
+#define SCREEN_LINE     2048            /* pixels: no machine draws a wider line */
 #define MAX_TYPE        256             /* characters per type command */
 #define PAUSE_FRAMES    3               /* a pause no CPU took (WAI, STOP): stop between frames */
 
@@ -766,7 +767,7 @@ static bool cmd_screen(out_t *o, const char *id, char **args, int argc)
         return true;
     }
     uint32_t y, n;
-    if (argc < 2 || !parse_num(args[0], &y) || !parse_num(args[1], &n) || w <= 0 || w > 2048) {
+    if (argc < 2 || !parse_num(args[0], &y) || !parse_num(args[1], &n) || w <= 0 || w > SCREEN_LINE) {
         reply_error(o, id, "usage: screen [y count]");
         return false;
     }
@@ -779,16 +780,26 @@ static bool cmd_screen(out_t *o, const char *id, char **args, int argc)
     } else if (y + n > (uint32_t)h) {
         n = (uint32_t)h - y;
     }
-    static uint16_t *pixels;
+    /* Each line drawn into a line of its own and its first w pixels taken:
+     * a machine whose mode changes on its own thread between screen() and
+     * render_line() (the ST's resolution, the C128's 40/80 key) draws a
+     * line of the new width, and drawn in place the last one overran
+     * pixels (test/dbg_test.c's testscreen)
+     */
+    static uint16_t *pixels, *line;
     if (pixels == NULL) {
         pixels = emudbg_os_alloc(SCREEN_BYTES);
-        if (pixels == NULL) {
-            reply_error(o, id, "no memory");
-            return false;
-        }
+    }
+    if (line == NULL) {
+        line = emudbg_os_alloc(SCREEN_LINE * sizeof(uint16_t));
+    }
+    if (pixels == NULL || line == NULL) {
+        reply_error(o, id, "no memory");
+        return false;
     }
     for (uint32_t k = 0; k < n; k++) {
-        s_machine->render_line((int)(y + k), pixels + k * (uint32_t)w);
+        s_machine->render_line((int)(y + k), line);
+        memcpy(pixels + k * (uint32_t)w, line, (size_t)w * sizeof(uint16_t));
     }
     out_printf(o, ",\"y\":%lu,\"count\":%lu,\"data\":\"", (unsigned long)y, (unsigned long)n);
     out_base64(o, (const uint8_t *)pixels, (size_t)n * (size_t)w * 2);
