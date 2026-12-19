@@ -168,6 +168,95 @@ esp_err_t esp_vfs_fat_sdmmc_mount(const char* base_path,
     const esp_vfs_fat_mount_config_t* mount_config,
     sdmmc_card_t** out_card);
 
+
+/*
+ * Result classification for transactional native SDMMC mounting.
+ */
+typedef enum {
+    ESP_VFS_FAT_SDMMC_MOUNT_NOT_STARTED = 0,
+    ESP_VFS_FAT_SDMMC_MOUNT_SUCCESS,
+    ESP_VFS_FAT_SDMMC_MOUNT_FAILED_CLEAN,
+    ESP_VFS_FAT_SDMMC_MOUNT_FAILED_UNCERTAIN,
+} esp_vfs_fat_sdmmc_mount_state_t;
+
+typedef enum {
+    ESP_VFS_FAT_SDMMC_STAGE_NONE = 0,
+    ESP_VFS_FAT_SDMMC_STAGE_PREFLIGHT,
+    ESP_VFS_FAT_SDMMC_STAGE_ALLOCATE,
+    ESP_VFS_FAT_SDMMC_STAGE_HOST_INIT,
+    ESP_VFS_FAT_SDMMC_STAGE_SLOT_INIT,
+    ESP_VFS_FAT_SDMMC_STAGE_CARD_INIT,
+    ESP_VFS_FAT_SDMMC_STAGE_DISKIO_REGISTER,
+    ESP_VFS_FAT_SDMMC_STAGE_VFS_REGISTER,
+    ESP_VFS_FAT_SDMMC_STAGE_FAT_MOUNT,
+    ESP_VFS_FAT_SDMMC_STAGE_PUBLISH,
+} esp_vfs_fat_sdmmc_mount_stage_t;
+
+/*
+ * Resource mask. Power-control and DMA backing storage are owned
+ * by the caller and are not included in this mask.
+ */
+typedef enum {
+    ESP_VFS_FAT_SDMMC_RES_CONTEXT = 1u << 0,
+    ESP_VFS_FAT_SDMMC_RES_CARD    = 1u << 1,
+    ESP_VFS_FAT_SDMMC_RES_PATH    = 1u << 2,
+    ESP_VFS_FAT_SDMMC_RES_HOST    = 1u << 3,
+    ESP_VFS_FAT_SDMMC_RES_SLOT    = 1u << 4,
+    ESP_VFS_FAT_SDMMC_RES_DISKIO  = 1u << 5,
+    ESP_VFS_FAT_SDMMC_RES_VFS     = 1u << 6,
+    ESP_VFS_FAT_SDMMC_RES_VOLUME  = 1u << 7,
+} esp_vfs_fat_sdmmc_resource_t;
+
+typedef struct {
+    esp_vfs_fat_sdmmc_mount_state_t state;
+    esp_vfs_fat_sdmmc_mount_stage_t stage;
+
+    /* Primary failure is never replaced by a rollback failure. */
+    esp_err_t mount_error;
+    esp_err_t rollback_error;
+
+    /* FatFs results, or -1 when the operation was not attempted. */
+    int mount_fresult;
+    int rollback_fresult;
+
+    /* Resources retained after a failed transaction. */
+    uint32_t retained_resources;
+    uint32_t uncertain_resources;
+
+    /*
+     * True when externally owned backing resources must not
+     * be released, including power control and DMA buffers.
+     */
+    bool retain_caller_resources;
+} esp_vfs_fat_sdmmc_mount_result_t;
+
+/*
+ * Transactional native SDMMC mount.
+ *
+ * Requires exclusive host, registry, namespace and volume lifecycle
+ * control, with no active filesystem consumers during the operation.
+ *
+ * Formatting on failure is not supported.
+ *
+ * out_result is mandatory. out_card is optional and is NULL on failure.
+ *
+ * Returns the original mount error, preserving rollback diagnostics
+ * in out_result.
+ *
+ * FAILED_UNCERTAIN is not recoverable by a blind retry or teardown.
+ * Caller-owned backing resources must be retained when indicated.
+ *
+ * This interface does not provide hotplug or concurrent lifecycle
+ * management.
+ */
+esp_err_t esp_vfs_fat_sdmmc_mount_ex(
+    const char *base_path,
+    const sdmmc_host_t *host_config,
+    const void *slot_config,
+    const esp_vfs_fat_mount_config_t *mount_config,
+    sdmmc_card_t **out_card,
+    esp_vfs_fat_sdmmc_mount_result_t *out_result);
+
 /**
  * @brief Convenience function to get FAT filesystem on SD card registered in VFS
  *

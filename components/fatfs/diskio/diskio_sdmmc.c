@@ -120,22 +120,113 @@ void ff_sdmmc_set_disk_status_check(BYTE pdrv, bool enable)
     s_disk_status_check_en[pdrv] = enable;
 }
 
+static const ff_diskio_impl_t sdmmc_impl = {
+    .init = &ff_sdmmc_initialize,
+    .status = &ff_sdmmc_status,
+    .read = &ff_sdmmc_read,
+    .write = &ff_sdmmc_write,
+    .ioctl = &ff_sdmmc_ioctl
+};
+
 void ff_diskio_register_sdmmc(BYTE pdrv, sdmmc_card_t* card)
 {
-    static const ff_diskio_impl_t sdmmc_impl = {
-        .init = &ff_sdmmc_initialize,
-        .status = &ff_sdmmc_status,
-        .read = &ff_sdmmc_read,
-        .write = &ff_sdmmc_write,
-        .ioctl = &ff_sdmmc_ioctl
-    };
     s_cards[pdrv] = card;
     s_disk_status_check_en[pdrv] = false;
     ff_diskio_register(pdrv, &sdmmc_impl);
 }
 
+esp_err_t ff_diskio_register_sdmmc_checked(
+    BYTE pdrv,
+    sdmmc_card_t *card,
+    const ff_diskio_impl_t **out_identity)
+{
+    if (out_identity == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *out_identity = NULL;
+
+    if (pdrv >= FF_VOLUMES || card == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (s_cards[pdrv] != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* A card must not be registered on two physical drives. */
+    for (BYTE i = 0; i < FF_VOLUMES; ++i) {
+        if (s_cards[i] == card) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+    const ff_diskio_impl_t *identity = NULL;
+
+    esp_err_t err = ff_diskio_register_checked(
+        pdrv, &sdmmc_impl, &identity);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /*
+     * No fallible operation follows generic registration.
+     * Exclusive lifecycle prevents access before publication
+     * of the SDMMC card reference.
+     */
+    s_cards[pdrv] = card;
+    s_disk_status_check_en[pdrv] = false;
+    *out_identity = identity;
+
+    return ESP_OK;
+}
+
+esp_err_t ff_diskio_unregister_sdmmc_checked(
+    BYTE pdrv,
+    const sdmmc_card_t *expected_card,
+    const ff_diskio_impl_t *expected_identity)
+{
+    if (pdrv >= FF_VOLUMES ||
+        expected_card == NULL ||
+        expected_identity == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (s_cards[pdrv] != expected_card) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ff_diskio_check_identity(
+        pdrv, expected_identity);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /*
+     * Both identities have been checked. No concurrent
+     * registry changes or DiskIO consumers are permitted.
+     */
+    err = ff_diskio_unregister_checked(
+        pdrv, expected_identity);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_cards[pdrv] = NULL;
+    s_disk_status_check_en[pdrv] = false;
+
+    return ESP_OK;
+}
+
 BYTE ff_diskio_get_pdrv_card(const sdmmc_card_t* card)
 {
+    if (card == NULL) {
+        return FF_DRV_NOT_USED;
+    }
+
     for (int i = 0; i < FF_VOLUMES; i++) {
         if (card == s_cards[i]) {
             return i;

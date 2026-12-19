@@ -55,6 +55,25 @@ void ff_diskio_register(BYTE pdrv, const ff_diskio_impl_t* discio_impl);
 
 #define ff_diskio_unregister(pdrv_) ff_diskio_register(pdrv_, NULL)
 
+/*
+ * Checked lifecycle operations.
+ * Caller must serialize all registry changes and exclude I/O
+ * during registration and removal.
+ */
+esp_err_t ff_diskio_register_checked(
+    BYTE pdrv,
+    const ff_diskio_impl_t *impl,
+    const ff_diskio_impl_t **out_identity);
+
+esp_err_t ff_diskio_check_identity(
+    BYTE pdrv,
+    const ff_diskio_impl_t *expected_identity);
+
+esp_err_t ff_diskio_unregister_checked(
+    BYTE pdrv,
+    const ff_diskio_impl_t *expected_identity);
+
+
 
 /**
  * Get next available drive number

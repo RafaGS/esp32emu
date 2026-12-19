@@ -83,6 +83,76 @@ void ff_diskio_register(BYTE pdrv, const ff_diskio_impl_t* discio_impl)
     s_impls[pdrv] = impl;
 }
 
+esp_err_t ff_diskio_register_checked(
+    BYTE pdrv,
+    const ff_diskio_impl_t *impl,
+    const ff_diskio_impl_t **out_identity)
+{
+    if (out_identity == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *out_identity = NULL;
+
+    if (pdrv >= FF_VOLUMES || impl == NULL ||
+        impl->init == NULL || impl->status == NULL ||
+        impl->read == NULL || impl->write == NULL ||
+        impl->ioctl == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (s_impls[pdrv] != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ff_diskio_impl_t *copy = malloc(sizeof(*copy));
+
+    if (copy == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    memcpy(copy, impl, sizeof(*copy));
+
+    s_impls[pdrv] = copy;
+    *out_identity = copy;
+
+    return ESP_OK;
+}
+
+esp_err_t ff_diskio_check_identity(
+    BYTE pdrv,
+    const ff_diskio_impl_t *expected_identity)
+{
+    if (pdrv >= FF_VOLUMES || expected_identity == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (s_impls[pdrv] != expected_identity) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t ff_diskio_unregister_checked(
+    BYTE pdrv,
+    const ff_diskio_impl_t *expected_identity)
+{
+    esp_err_t err = ff_diskio_check_identity(
+        pdrv, expected_identity);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    ff_diskio_impl_t *impl = s_impls[pdrv];
+
+    s_impls[pdrv] = NULL;
+    free(impl);
+
+    return ESP_OK;
+}
+
 DSTATUS ff_disk_initialize (BYTE pdrv)
 {
     return s_impls[pdrv]->init(pdrv);

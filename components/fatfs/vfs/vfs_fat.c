@@ -20,6 +20,7 @@
 #include "esp_log.h"
 #include "ff.h"
 #include "diskio_impl.h"
+#include "vfs_fat_internal.h"
 
 #define F_WRITE_MALLOC_ZEROING_BUF_SIZE_LIMIT 512
 
@@ -116,8 +117,6 @@ static int vfs_fat_utime(void* ctx, const char *path, const struct utimbuf *time
 static int fresult_to_errno(FRESULT fr);
 
 static vfs_fat_ctx_t* s_fat_ctxs[FF_VOLUMES] = { NULL };
-//backwards-compatibility with esp_vfs_fat_unregister()
-static vfs_fat_ctx_t* s_fat_ctx = NULL;
 
 
 static size_t find_context_index_by_path(const char* base_path)
@@ -187,6 +186,83 @@ static const esp_vfs_fs_ops_t s_vfs_fat = {
 #endif // CONFIG_VFS_SUPPORT_DIR
 };
 
+
+/*
+ * ff_memalloc accepts an unsigned allocation size.
+ * Check both allocations before multiplying or adding.
+ */
+static bool vfs_fat_sizes_valid(size_t max_files)
+{
+    const size_t limit = UINT_MAX;
+
+    return max_files > 0 &&
+           max_files <= INT_MAX &&
+           sizeof(vfs_fat_ctx_t) <= limit &&
+           max_files <=
+               (limit - sizeof(vfs_fat_ctx_t)) / sizeof(FIL) &&
+           max_files <= limit / sizeof(uint32_t);
+}
+
+static bool vfs_fat_numeric_drive(const char *drive)
+{
+    return drive != NULL &&
+           strlen(drive) == 2 &&
+           drive[0] >= '0' &&
+           drive[0] <= '9' &&
+           drive[1] == ':' &&
+           (unsigned)(drive[0] - '0') < FF_VOLUMES;
+}
+
+/*
+ * Exclusive lifecycle is required.
+ * The caller must also own the path in the global VFS namespace.
+ * This check covers the local FATFS VFS registry.
+ */
+esp_err_t esp_vfs_fat_check_register_cfg(
+    const esp_vfs_fat_conf_t *conf)
+{
+    if (conf == NULL ||
+        conf->base_path == NULL ||
+        !vfs_fat_numeric_drive(conf->fat_drive)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t len = strlen(conf->base_path);
+
+    if (len < 2 ||
+        len >= sizeof(((vfs_fat_ctx_t *)0)->base_path) ||
+        conf->base_path[0] != '/' ||
+        conf->base_path[len - 1] == '/') {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!vfs_fat_sizes_valid(conf->max_files)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    if (find_context_index_by_path(conf->base_path) < FF_VOLUMES) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /*
+     * Do not share a logical drive with another VFS context.
+     * Reject ambiguous legacy drive specifications as well.
+     */
+    for (size_t i = 0; i < FF_VOLUMES; ++i) {
+        if (s_fat_ctxs[i] != NULL &&
+            (!vfs_fat_numeric_drive(s_fat_ctxs[i]->fat_drive) ||
+             strcmp(s_fat_ctxs[i]->fat_drive, conf->fat_drive) == 0)) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+    if (find_unused_context_index() == FF_VOLUMES) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
+}
+
 esp_err_t esp_vfs_fat_register_cfg(const esp_vfs_fat_conf_t* conf, FATFS** out_fs)
 {
     size_t ctx = find_context_index_by_path(conf->base_path);
@@ -207,6 +283,10 @@ esp_err_t esp_vfs_fat_register_cfg(const esp_vfs_fat_conf_t* conf, FATFS** out_f
         max_files = 1;  // ff_memalloc(max_files * sizeof(bool)) below will fail if max_files == 0
     }
 
+    if (!vfs_fat_sizes_valid(max_files)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
     size_t ctx_size = sizeof(vfs_fat_ctx_t) + max_files * sizeof(FIL);
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ff_memalloc(ctx_size);
     if (fat_ctx == NULL) {
@@ -223,25 +303,129 @@ esp_err_t esp_vfs_fat_register_cfg(const esp_vfs_fat_conf_t* conf, FATFS** out_f
     }
     memset(fat_ctx->flags, 0, max_files * sizeof(*fat_ctx->flags));
     fat_ctx->max_files = max_files;
-    strlcpy(fat_ctx->fat_drive, conf->fat_drive, sizeof(fat_ctx->fat_drive) - 1);
-    strlcpy(fat_ctx->base_path, conf->base_path, sizeof(fat_ctx->base_path) - 1);
+    strlcpy(fat_ctx->fat_drive, conf->fat_drive, sizeof(fat_ctx->fat_drive));
+    strlcpy(fat_ctx->base_path, conf->base_path, sizeof(fat_ctx->base_path));
+
+    _lock_init(&fat_ctx->lock);
 
     esp_err_t err = esp_vfs_register_fs(conf->base_path, &s_vfs_fat, ESP_VFS_FLAG_CONTEXT_PTR | ESP_VFS_FLAG_STATIC, fat_ctx);
     if (err != ESP_OK) {
+        _lock_close(&fat_ctx->lock);
         free(fat_ctx->flags);
         free(fat_ctx);
         return err;
     }
 
-    _lock_init(&fat_ctx->lock);
     s_fat_ctxs[ctx] = fat_ctx;
-
-    //compatibility
-    s_fat_ctx = fat_ctx;
 
     if (out_fs) {
         *out_fs = &fat_ctx->fs;
     }
+
+    return ESP_OK;
+}
+
+
+esp_err_t esp_vfs_fat_register_checked(
+    const esp_vfs_fat_conf_t *conf,
+    FATFS **out_fs)
+{
+    if (out_fs == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *out_fs = NULL;
+
+    esp_err_t err = esp_vfs_fat_check_register_cfg(conf);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    FATFS *fs = NULL;
+    err = esp_vfs_fat_register_cfg(conf, &fs);
+
+    /*
+     * Never return ownership of an existing foreign FATFS object.
+     */
+    if (err == ESP_OK) {
+        *out_fs = fs;
+    }
+
+    return err;
+}
+
+esp_err_t esp_vfs_fat_unregister_checked(
+    const char *base_path,
+    const FATFS *expected_fs)
+{
+    if (base_path == NULL || expected_fs == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t ctx = find_context_index_by_path(base_path);
+
+    if (ctx == FF_VOLUMES) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    vfs_fat_ctx_t *fat_ctx = s_fat_ctxs[ctx];
+
+    if (&fat_ctx->fs != expected_fs) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /*
+     * Do not release an object referenced by any logical volume.
+     */
+    for (BYTE i = 0; i < FF_VOLUMES; ++i) {
+        FATFS *registered = NULL;
+
+        if (ff_get_registered_fs(i, &registered) != FR_OK ||
+            registered == expected_fs) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+    /*
+     * This is a defensive check, not a substitute for quiescence.
+     */
+    for (size_t i = 0; i < fat_ctx->max_files; ++i) {
+        if (fat_ctx->files[i].obj.fs != NULL) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+
+#ifdef CONFIG_VFS_SUPPORT_DIR
+    if (!SLIST_EMPTY(&fat_ctx->open_dirs)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
+
+    esp_err_t err = esp_vfs_unregister(fat_ctx->base_path);
+
+    /*
+     * A failed unregister is not evidence that the route is gone.
+     * Preserve the complete context and its memory.
+     */
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_fat_ctxs[ctx] = NULL;
+
+    _lock_close(&fat_ctx->lock);
+
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    for (size_t i = 0; i < fat_ctx->max_files; ++i) {
+        if (fat_ctx->files[i].buf != NULL) {
+            ff_memfree(fat_ctx->files[i].buf);
+        }
+    }
+#endif
+
+    free(fat_ctx->flags);
+    free(fat_ctx);
 
     return ESP_OK;
 }

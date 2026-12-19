@@ -3668,6 +3668,27 @@ static FRESULT validate (	/* Returns FR_OK or FR_INVALID_OBJECT */
 /* Mount/Unmount a Logical Drive                                         */
 /*-----------------------------------------------------------------------*/
 
+/*
+ * Read-only registry inspection.
+ * The caller must serialize volume lifecycle operations.
+ */
+FRESULT ff_get_registered_fs(BYTE ldrv, FATFS **out_fs)
+{
+    if (out_fs == NULL) {
+        return FR_INVALID_PARAMETER;
+    }
+
+    *out_fs = NULL;
+
+    if (ldrv >= FF_VOLUMES) {
+        return FR_INVALID_DRIVE;
+    }
+
+    *out_fs = FatFs[ldrv];
+
+    return FR_OK;
+}
+
 FRESULT f_mount (
 	FATFS* fs,			/* Pointer to the filesystem object to be registered (NULL:unmount)*/
 	const TCHAR* path,	/* Logical drive number to be mounted/unmounted */
