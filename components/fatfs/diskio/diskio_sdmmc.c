@@ -105,6 +105,16 @@ static DRESULT ff_sdmmc_ioctl (BYTE pdrv, BYTE cmd, void* buff)
             return RES_ERROR;
 #if FF_USE_TRIM
         case CTRL_TRIM:
+#if CONFIG_IDF_TARGET_ESP32P4
+            /*
+             * Waveshare baseline: TRIM is advisory and disabled
+             * on native SDMMC slot 0. Never issue CMD38 here.
+             */
+            if (!(card->host.flags & SDMMC_HOST_FLAG_SPI) &&
+                card->host.slot == 0) {
+                return RES_PARERR;
+            }
+#endif
             if (sdmmc_can_trim(card) != ESP_OK) {
                 return RES_PARERR;
             }

@@ -455,6 +455,15 @@ static void cmd_sd(void)
     mem_snapshot("before sdcard_mount");
     if (!sdcard_mount()) {
         s_sd_ok = false;
+
+        if (sdcard_mount_state() != SDCARD_STATE_UNAVAILABLE) {
+            printf("SD: FAIL_UNCERTAIN; bring-up stopped\n"
+                   "LDO/DMA resources preserved; no automatic retry\n");
+
+            for (;;) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
         printf("SD: FAIL (sdcard_mount: no card or mount error, see the messages above; the card is not formatted)\n");
         return;
     }

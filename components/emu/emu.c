@@ -1220,6 +1220,18 @@ void emu_run(const emu_machine_t *machine)
 
     bool sd = sdcard_mount();
     s_info.sd_card = sd;
+
+    if (!sd && sdcard_mount_state() != SDCARD_STATE_UNAVAILABLE) {
+        ESP_LOGE(TAG, "SD lifecycle uncertain; runtime startup stopped");
+
+        /*
+         * Do not start storage, disks, network, or machine consumers.
+         * Do not automatically restart over uncertain SD resources.
+         */
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
     if (M->storage) {
         M->storage(sd);
     }
