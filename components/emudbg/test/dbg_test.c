@@ -6,7 +6,7 @@
  * sends commands as the network task would and checks the answers and the
  * stops: breakpoints, steps into, over and out of calls (one with its
  * parameters inline), interrupts coming during steps, pause, frames,
- * registers, memory, reset.
+ * registers, memory, reset, a step of a CPU the machine holds.
  */
 #include <pthread.h>
 #include <stdarg.h>
@@ -321,6 +321,7 @@ static void test6502(void)
 
 static uint8_t s_zram[65536];
 static volatile bool s_zrun = true;
+static volatile bool s_zheld;           /* the machine holds the CPU: no instructions */
 
 static uint8_t z_in(uint16_t port, int at) { (void)port; (void)at; return 0xFF; }
 static void z_out(uint16_t port, uint8_t v, int at) { (void)port; (void)v; (void)at; z80.int_line = 0; }
@@ -358,10 +359,10 @@ static void *runz80(void *arg)
     while (s_zrun) {
         for (int k = 0; k < 400; k++) {
             int t = 0;
-            while (t < 41) {
+            while (t < 41 && !s_zheld) {
                 t += z80_step();
             }
-            z80.int_line = 1;
+            z80.int_line = !s_zheld;
         }
         emudbg_frame_end();
         usleep(500);
@@ -412,6 +413,22 @@ static void testz80(void)
     CHECK(call_ok > 0, "z80: step over CALL not seen");
     const char *r = cmd("disasm 0 0x0100 2");
     CHECK(strstr(r, "IM 1") && strstr(r, "EI"), "z80 disasm: %s", r);
+
+    /* The machine holds the CPU (a PCW waiting for its boot disk): a pause
+     * and then a step stop between frames, where it is
+     */
+    s_zheld = true;
+    cmd("continue");
+    pc = stop_after("pause", -1, reason, sizeof(reason));
+    CHECK(strcmp(reason, "pause") == 0, "held pause: %lx %s", pc, reason);
+    long held = pc;
+    pc = stop_after("step 0", -1, reason, sizeof(reason));
+    CHECK(pc == held && strcmp(reason, "pause") == 0, "held step: %lx %s (at %lx)", pc, reason, held);
+    pc = stop_after("next 0", -1, reason, sizeof(reason));
+    CHECK(pc == held && strcmp(reason, "pause") == 0, "held next: %lx %s (at %lx)", pc, reason, held);
+    s_zheld = false;
+    pc = stop_after("step 0", -1, reason, sizeof(reason));
+    CHECK(strcmp(reason, "step") == 0, "step once let go: %lx %s", pc, reason);
     emudbg_client(false);
     s_zrun = false;
     pthread_join(th, NULL);

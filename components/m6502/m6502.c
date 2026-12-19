@@ -520,7 +520,7 @@ void m6502_reset(m6502_t *cpu)
 uint8_t m6502_peek(const m6502_t *cpu, uint16_t addr)
 {
     const uint8_t *p = cpu->rd[addr >> 8];
-    return p ? p[addr & 0xFF] : 0xFF;
+    return p ? p[addr & 0xFF] : cpu->peek ? cpu->peek(cpu, addr) : 0xFF;
 }
 
 /* ---- Instructions ---- */

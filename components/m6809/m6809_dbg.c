@@ -1,6 +1,7 @@
 /*
- * The 6809 / 6309 for the debugger (emudbg.h): registers (the 6309's too),
- * memory through the page tables, the disassembler, calls and returns.
+ * The 6809 / 6309 for the debugger (emudbg.h): registers (the 6309's too,
+ * on its own arch), memory through the page tables, the disassembler, calls
+ * and returns.
  */
 #include "m6809.h"
 #include "emudbg.h"
@@ -16,14 +17,14 @@ static const emudbg_reg_t s_regs[] = {
     { "DP", 8, 0, NULL },
     { "CC", 8, EMUDBG_REG_FLAGS, "EFHINZVC" },
     { "cycles", 32, EMUDBG_REG_RO, NULL },
-    /* the 6309's */
+    /* the 6309's (emudbg_arch_6309 only) */
     { "E", 8, 0, NULL },
     { "F", 8, 0, NULL },
     { "V", 16, 0, NULL },
     { "MD", 8, EMUDBG_REG_FLAGS, "DI----FN" },
 };
 
-enum { R_PC, R_A, R_B, R_X, R_Y, R_U, R_S, R_DP, R_CC, R_CYCLES, R_E, R_F, R_V, R_MD };
+enum { R_PC, R_A, R_B, R_X, R_Y, R_U, R_S, R_DP, R_CC, R_CYCLES, R_E, R_F, R_V, R_MD, R_COUNT };
 
 static uint32_t get_reg(emudbg_cpu_t *cpu, int reg)
 {
@@ -122,11 +123,30 @@ static void set_map(emudbg_cpu_t *cpu, const uint8_t *map)
     c->dbg_map = map;
 }
 
+_Static_assert(sizeof(s_regs) / sizeof(s_regs[0]) == R_COUNT, "a name for each register");
+
+/* The 6809: its registers only */
 const emudbg_arch_t emudbg_arch_6809 = {
     .arch = "6809",
     .addr_bits = 16,
     .regs = s_regs,
-    .reg_count = sizeof(s_regs) / sizeof(s_regs[0]),
+    .reg_count = R_E,
+    .get_reg = get_reg,
+    .set_reg = set_reg,
+    .peek = peek,
+    .poke = poke,
+    .disassemble = disassemble,
+    .insn = insn,
+    .interrupts = interrupts,
+    .set_map = set_map,
+};
+
+/* The 6309: the same instruction set's family ("6809"), with E, F, V and MD */
+const emudbg_arch_t emudbg_arch_6309 = {
+    .arch = "6809",
+    .addr_bits = 16,
+    .regs = s_regs,
+    .reg_count = R_COUNT,
     .get_reg = get_reg,
     .set_reg = set_reg,
     .peek = peek,

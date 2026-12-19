@@ -117,6 +117,11 @@ struct m6502 {
      */
     const uint8_t *volatile dbg_map;
     void *dbg;
+    /* Memory without side effects in a page the core has no pointer for
+     * (NULL: those read $FF): the machine's RAM behind its callbacks, for
+     * m6502_peek() (the debugger, the disassembler, the vectors)
+     */
+    uint8_t (*peek)(const m6502_t *cpu, uint16_t addr);
 };
 
 void m6502_init(m6502_t *cpu, const m6502_bus_t *bus);
@@ -179,8 +184,8 @@ static inline void m6502_set_overflow(m6502_t *cpu)
     cpu->p |= M6502_V;
 }
 
-/* Memory as the CPU sees it, without side effects (I/O pages read 0xFF
- * unless peek is given)
+/* Memory as the CPU sees it, without side effects (a page without a
+ * pointer: cpu->peek, else 0xFF)
  */
 uint8_t m6502_peek(const m6502_t *cpu, uint16_t addr);
 

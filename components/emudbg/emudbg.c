@@ -26,7 +26,8 @@
 #define SCREEN_BYTES    (44 * 1024)     /* RGB565 per screen answer */
 #define SCREEN_LINE     2048            /* pixels: no machine draws a wider line */
 #define MAX_TYPE        256             /* characters per type command */
-#define PAUSE_FRAMES    3               /* a pause no CPU took (WAI, STOP): stop between frames */
+#define PAUSE_FRAMES    3               /* a pause no CPU took (WAI, STOP), a step its CPU didn't
+                                           take (a PCW waiting for its boot disk): stop between frames */
 
 typedef enum { STEP_NONE, STEP_INTO, STEP_OVER, STEP_OUT } step_mode_t;
 
@@ -66,6 +67,7 @@ static struct {
     bool irq_last_return;
     uint32_t entries[MAX_ENTRIES];      /* the interrupt handlers */
     int entry_count;
+    int idle_frames;                    /* frames the stepping CPU ran no instruction in */
 } s_step;
 
 static struct {
@@ -318,6 +320,9 @@ void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc)
         return;
     }
     const char *reason = NULL;
+    if (s_step.mode != STEP_NONE && s_step.cpu == i) {
+        s_step.idle_frames = 0;
+    }
     if (s_pause_req) {
         reason = "pause";
     } else if (s_step.mode != STEP_NONE && s_step.cpu == i && step_hit(i, cpu, pc)) {
@@ -338,7 +343,8 @@ void emudbg_hit(emudbg_cpu_t *cpu, uint32_t pc)
 void emudbg_frame_end(void)
 {
     s_frame_count++;
-    if (s_machine == NULL || !(s_quiet || s_reset_req || s_frames_left > 0 || s_pause_req)) {
+    if (s_machine == NULL || !(s_quiet || s_reset_req || s_frames_left > 0 || s_pause_req ||
+                               s_step.mode != STEP_NONE)) {
         return;
     }
     emudbg_os_lock();
@@ -369,6 +375,14 @@ void emudbg_frame_end(void)
     if (s_pause_req && ++s_pause_frames >= PAUSE_FRAMES) {
         /* No CPU ran an instruction (waiting for an interrupt, stopped) */
         stop(0, reg_value(0, s_cpu[0].pc_reg), "pause");
+        return;
+    }
+    if (s_step.mode != STEP_NONE && ++s_step.idle_frames >= PAUSE_FRAMES) {
+        /* The stepping CPU ran no instruction (HALT or WAI with interrupts
+         * off, a CPU the machine holds: a PCW waiting for its boot disk)
+         */
+        int i = s_step.cpu;
+        stop(i, reg_value(i, s_cpu[i].pc_reg), "pause");
         return;
     }
     emudbg_os_unlock();
@@ -619,6 +633,7 @@ static bool cmd_step(out_t *o, const char *id, const char *cmd, int i)
     s_step.pc = pc;
     s_step.sp = stack_value(i);
     s_step.in_irq = false;
+    s_step.idle_frames = 0;
     s_step.entry_count = cpu->arch->interrupts ? cpu->arch->interrupts(cpu, s_step.entries, MAX_ENTRIES) : 0;
     emudbg_insn_t kind = cpu->arch->insn(cpu, pc);
     s_step.last_return = kind == EMUDBG_INSN_RETURN;
