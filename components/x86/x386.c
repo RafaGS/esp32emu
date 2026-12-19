@@ -4953,6 +4953,7 @@ static INLINE void run_body(x86_t *c)
     uint32_t n = 0;
     code_start(c, &q, c->eip);
     while (LIKELY(c->clk < c->budget)) {
+        c->run_n = n;
         bool trace = false;
         if (UNLIKELY(c->lines | (c->eflags & TF) | DEBUGGER_ON(c))) {
             if (c->inhibit) {
@@ -5010,9 +5011,11 @@ int32_t x386_run(x86_t *c, int32_t clocks)
     c->budget = clocks;
     c->clk = 0;
     c->in_run = true;
+    c->run_n = 0;
     if (setjmp(c->fault_jmp)) {
+        c->insns += c->run_n + 1;   /* (the loop's count, lost with its locals; the faulting one) */
+        c->run_n = 0;
         deliver_fault(c);
-        c->insns++;
     }
     run_386(c);
     c->in_run = false;

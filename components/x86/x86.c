@@ -3844,6 +3844,7 @@ static INLINE void run_body(x86_t *c, const bool i286, const bool dbg)
     int32_t clk = c->clk;               /* (cpu->clk, in a register for the test) */
     code_start(c, &q, c->ip);
     while (LIKELY(clk < c->budget)) {
+        c->run_n = n;
         /* Interrupts, HLT, the instruction after STI or MOV SS, TF, the
          * debugger: one test
          */
@@ -3930,9 +3931,11 @@ X86_HOT int32_t x86_run(x86_t *c, int32_t clocks)
     c->budget = clocks;
     c->clk = 0;
     c->in_run = true;
+    c->run_n = 0;
     if (setjmp(c->fault_jmp)) {
+        c->insns += c->run_n + 1;   /* (the loop's count, lost with its locals; the faulting one) */
+        c->run_n = 0;
         deliver_fault(c);
-        c->insns++;
     }
 #if EMUDBG_ENABLED
     if (c->dbg_map != NULL) {

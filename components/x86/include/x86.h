@@ -307,6 +307,7 @@ struct x86 {
     uint16_t last_prefix;           /* IP of its last prefix (the 8086's resumed strings) */
     int16_t bank;                   /* the prefetch queue's fill, in clocks of fetching (8088, 8086; the 286's half clocks) */
     uint32_t busy;                  /* clocks the instruction's data transfers took the bus (the 286: transfers) */
+    uint32_t run_n;                 /* instructions the run had done (a fault's longjmp loses its count) */
     uint8_t fetched;                /* bytes the instruction took from the queue */
     uint8_t max_len;                /* the longest instruction (the 286's 10; 255: no limit) */
     bool flush;                     /* it jumped: the queue starts empty */
