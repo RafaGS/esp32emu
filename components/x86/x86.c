@@ -3973,8 +3973,8 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     c->model = model;
     c->bus = *bus;
     c->page = page;
-    /* the address bus: 20 bits, the 286's and 386SX's 24, the 386DX's 32 */
-    c->addr_mask = model == X86_80386 ? 0xFFFFFFFF : model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
+    /* the address bus: 20 bits, the 286's and 386SX's 24, the 386DX's and 486s' 32 */
+    c->addr_mask = X86_BUS32(model) ? 0xFFFFFFFF : model >= X86_80286 ? 0xFFFFFF : 0xFFFFF;
     c->max_len = model == X86_80286 ? 10 : model >= X86_80386 ? 15 : 255;
 #if X86_HAS_386
     if (model >= X86_80386) {
@@ -3988,6 +3988,9 @@ void x86_init(x86_t *c, x86_model_t model, const x86_bus_t *bus, const uintptr_t
     }
     if (model >= X86_80386) {
         x86_set_wait(c, 0);         /* (the 386's bus table: its transfers) */
+    }
+    if (X86_IS486(model)) {
+        x86_set_cache_bus(c, 2, 1, 2);      /* (no wait states: 2-1-1-1) */
     }
 }
 
@@ -4048,8 +4051,16 @@ void x86_set_fpu(x86_t *c, bool present)
     c->has_fpu = present;
     x87_reset(&c->fpu, c->model);
     if (c->model >= X86_80386) {
-        c->cr0 = (c->cr0 & ~X86_CR0_ET) | (present ? X86_CR0_ET : 0);  /* (as a reset would find it) */
+        /* (as a reset would find it; the 486's always set) */
+        c->cr0 = (c->cr0 & ~X86_CR0_ET) | (present || X86_IS486(c->model) ? X86_CR0_ET : 0);
     }
+}
+
+void x86_set_cache_bus(x86_t *c, int first, int burst, int write)
+{
+    c->fill_first = (uint8_t)first;
+    c->fill_burst = (uint8_t)burst;
+    c->wr_bus = (uint8_t)write;
 }
 
 void x86_set_dram(x86_t *c, int page_bits, int hit, int miss)
@@ -4110,7 +4121,7 @@ void x86_flush(x86_t *c)
 void x86_set_a20(x86_t *c, bool open)
 {
     if (c->model >= X86_80286) {
-        uint32_t bus = c->model == X86_80386 ? 0xFFFFFFFF : 0xFFFFFF;
+        uint32_t bus = X86_BUS32(c->model) ? 0xFFFFFFFF : 0xFFFFFF;
         c->addr_mask = open ? bus : bus & ~0x100000u;
         x86_flush(c);
     }
@@ -4125,6 +4136,7 @@ void x86_set_a20(x86_t *c, bool open)
 #define x386_write8(c, a, v)
 #define x386_write16(c, a, v)
 #define x386_peek8(c, a)        0
+#define x386_poke8(c, a, v)     false
 #endif
 
 uint8_t x86_read8(x86_t *c, uint32_t addr)
@@ -4159,6 +4171,20 @@ void x86_write16(x86_t *c, uint32_t addr, uint16_t v)
         return;
     }
     mem_wr16(c, addr, v);
+}
+
+bool x86_poke8(x86_t *c, uint32_t addr, uint8_t v)
+{
+    if (IS386(c)) {
+        return x386_poke8(c, addr, v);
+    }
+    addr &= c->addr_mask;
+    uintptr_t e = c->page[addr >> X86_PAGE_SHIFT];
+    if (e & X86_NO_WRITE) {
+        return false;
+    }
+    ((uint8_t *)(e & ~(uintptr_t)0xFFF))[addr & 0xFFF] = v;
+    return true;
 }
 
 uint8_t x86_peek8(const x86_t *c, uint32_t addr)

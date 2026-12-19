@@ -22,4 +22,5 @@ uint16_t x386_read16(x86_t *c, uint32_t addr);
 void x386_write8(x86_t *c, uint32_t addr, uint8_t v);
 void x386_write16(x86_t *c, uint32_t addr, uint16_t v);
 uint8_t x386_peek8(const x86_t *c, uint32_t addr);
+bool x386_poke8(x86_t *c, uint32_t addr, uint8_t v);
 #endif

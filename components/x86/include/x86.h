@@ -1,6 +1,6 @@
 /*
- * x86 core: the Intel 8088, 8086, 80286 and 80386 (../esp32pc: the IBM
- * PC/XT and PC/AT).
+ * x86 core: the Intel 8088, 8086, 80286, 80386 and 80486 (../esp32pc: the
+ * IBM PC/XT and PC/AT, sdlpc's 386 and 486).
  *
  * Instruction-stepped, one core for the three, the model chosen at
  * x86_init(). They differ where the chips do:
@@ -64,6 +64,12 @@
  *    and addresses of 16 or 32 bits per instruction, 32-bit registers (r.d[],
  *    EIP, EFLAGS), FS and GS, CR0 (MSW its low half), CR2, CR3, the debug
  *    and test registers; real mode first (see x386.c for what's there).
+ *  - 80486 (x386.c's engine too): BSWAP, XADD, CMPXCHG, INVD, WBINVD,
+ *    INVLPG, CPUID on the DX2; CR0's NE (FPU errors as #MF), WP (the
+ *    supervisor's writes to read-only pages fault), AM with EFLAGS' AC (the
+ *    alignment check at CPL 3), CD and NW; the FPU on the chip (the DX's);
+ *    the 486's clocks, an 8 KB cache (its tags: timing only) and a
+ *    four-write buffer in front of the bus (x86_set_cache_bus()).
  *
  * To start: x86_init(), then x86_reset().
  */
@@ -106,7 +112,16 @@ enum {
     X86_NO_WRITE = 0x02,            /* writes go to bus.write (ROM: it ignores them) */
 };
 
-typedef enum { X86_8088, X86_8086, X86_80286, X86_80386, X86_80386SX } x86_model_t;
+/* The 486s (x386.c too): the DX with its FPU, the SX without, the DX2 (the
+ * DX's core at twice its bus's clock, and CPUID)
+ */
+typedef enum {
+    X86_8088, X86_8086, X86_80286, X86_80386, X86_80386SX, X86_80486, X86_80486SX, X86_80486DX2
+} x86_model_t;
+
+#define X86_IS486(m)    ((m) >= X86_80486)
+/* The 32-bit address bus: the 386DX and the 486s (the 386SX's is 24 bits) */
+#define X86_BUS32(m)    ((m) == X86_80386 || (m) >= X86_80486)
 
 /* Registers as encoded in instructions */
 enum { X86_AX, X86_CX, X86_DX, X86_BX, X86_SP, X86_BP, X86_SI, X86_DI };
@@ -118,6 +133,7 @@ enum {
     X86_SF = 0x0080, X86_TF = 0x0100, X86_IF = 0x0200, X86_DF = 0x0400,
     X86_OF = 0x0800, X86_IOPL = 0x3000, X86_NT = 0x4000,
     X86_RF = 0x10000, X86_VM = 0x20000,             /* the 386's */
+    X86_AC = 0x40000, X86_ID = 0x200000,            /* the 486's (ID: with CPUID) */
 };
 
 /* The 286's MSW */
@@ -130,6 +146,12 @@ enum { X86_MSW_PE = 0x0001, X86_MSW_MP = 0x0002, X86_MSW_EM = 0x0004, X86_MSW_TS
 #define X86_CR0_TS  0x00000008u
 #define X86_CR0_ET  0x00000010u
 #define X86_CR0_PG  0x80000000u
+/* The 486's */
+#define X86_CR0_NE  0x00000020u
+#define X86_CR0_WP  0x00010000u
+#define X86_CR0_AM  0x00040000u
+#define X86_CR0_NW  0x20000000u
+#define X86_CR0_CD  0x40000000u
 
 typedef struct {
     uint16_t sel;                   /* the segment register as the program sees it */
@@ -334,6 +356,18 @@ struct x86 {
     uint32_t dram_page;             /* the page used last */
     uint32_t slow_lo, slow_n;       /* a slow window (x86_set_slow(): the ISA bus's video memory) */
     uint8_t slow_clk;               /* and each 16-bit transfer's clocks there past a DRAM one's */
+    /* The 486 (x386.c's, x86_set_cache_bus()) */
+    bool i486;
+    bool ac_armed;                  /* CR0.AM and EFLAGS.AC: the alignment check at CPL 3 */
+    uint32_t eflags_ext;            /* EFLAGS bits past the 386's it keeps: AC, and ID with CPUID */
+    void *cache;                    /* its 8 KB cache's tags (timing only) */
+    uint32_t code_line;             /* the code's line looked up last (physical, >> 4) */
+    uint32_t win_phys;              /* the code window's physical address of IP 0 */
+    uint8_t fill_first, fill_burst; /* a line fill's first transfer and each of the other three */
+    uint8_t wr_bus;                 /* a write's time on the bus */
+    uint8_t wb_i;                   /* the write buffer's next slot */
+    int32_t bus_free;               /* the bus's next free clock (this run's) */
+    int32_t wb[4];                  /* the write buffer's four writes' ends (this run's) */
     /* Segment windows worked out before, by base (x86.c's seg_window()):
      * valid while gen is window_gen (x86_flush() moves it on)
      */
@@ -416,6 +450,12 @@ void x86_set_dram(x86_t *cpu, int page_bits, int hit, int miss);
  * each 16-bit transfer (an ISA bus slower than the CPU: its video memory)
  */
 void x86_set_slow(x86_t *cpu, uint32_t lo, uint32_t n, int clocks);
+/* The 486's bus, in CPU clocks: a cache line's fill (its first transfer,
+ * then each of the other three: a burst), a write's time (the write
+ * buffer's four hide it until they're full); the slow window's clocks as
+ * x86_set_slow()'s, for its uncached transfers
+ */
+void x86_set_cache_bus(x86_t *cpu, int first, int burst, int write);
 
 /* A coprocessor beside the CPU (after x86_init(); the 8087 or the 287 by
  * the model), or none: ESC instructions then do nothing but their bus cycle
@@ -465,8 +505,12 @@ uint16_t x86_read16(x86_t *cpu, uint32_t addr);
 void x86_write8(x86_t *cpu, uint32_t addr, uint8_t v);
 void x86_write16(x86_t *cpu, uint32_t addr, uint16_t v);
 
-/* Memory without side effects (what the table doesn't map reads 0xFF) */
+/* Memory without side effects (what the table doesn't map reads 0xFF; the
+ * 386's and 486's through their page tables while paging is on)
+ */
 uint8_t x86_peek8(const x86_t *cpu, uint32_t addr);
+/* A byte into memory so (not ROM or the bus's): false if it can't */
+bool x86_poke8(x86_t *cpu, uint32_t addr, uint8_t v);
 
 #ifdef X86_HOST_HOOK
 /* Host builds: called before each instruction (tracing) */
@@ -479,3 +523,6 @@ void x86_host_hook(x86_t *cpu);
 int x86_disassemble(const x86_t *cpu, uint16_t seg, uint16_t off, char *buf, int len);
 /* The same from bytes (up to 16 of them) */
 int x86_disassemble_bytes(x86_model_t model, const uint8_t *bytes, uint16_t off, char *buf, int len);
+/* The 386's and 486's: at a 32-bit offset, in 32-bit code (the code segment's D bit) or
+ * 16-bit; 66h and 67h switch an instruction's sizes */
+int x86_disassemble_code(x86_model_t model, const uint8_t *bytes, uint32_t off, bool code32, char *buf, int len);

@@ -73,7 +73,7 @@ typedef enum {
 /* A CPU core's side (m6502_dbg.c, z80_dbg.c, w65816_dbg.c, m68k_dbg.c, arm2_dbg.c, x86_dbg.c) */
 typedef struct {
     const char *arch;                   /* "6502", "65c816", "z80", "68000", "6809", "arm2", "x86" */
-    uint8_t addr_bits;                  /* 16, 24 or 26 (the ARM2: maps by page, as 24) */
+    uint8_t addr_bits;                  /* 16, 24, 26 (the ARM2: maps by page, as 24) or 32 (the 386, 486) */
     const emudbg_reg_t *regs;
     int reg_count;
     uint32_t (*get_reg)(emudbg_cpu_t *cpu, int reg);
@@ -193,6 +193,7 @@ extern const emudbg_arch_t emudbg_arch_z80;    /* z80 (one, global) */
 extern const emudbg_arch_t emudbg_arch_68000;  /* musashi (one, global): the machine gives peek and poke */
 extern const emudbg_arch_t emudbg_arch_arm2;   /* arm2: core = arm2_t * */
 extern const emudbg_arch_t emudbg_arch_x86;    /* x86: core = x86_t * (addresses linear) */
+extern const emudbg_arch_t emudbg_arch_x86_32; /* the 386 and 486: 32-bit registers and addresses */
 
 /* Before the instruction at pc (the core's registers are in its state):
  * may block until the debugger lets the machine go on, and may have

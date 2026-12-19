@@ -18,6 +18,17 @@
  * DR0-7, TR6/7, instructions up to 15 bytes, #UD for what the 386 doesn't
  * have (the 286's LOADALL among them). Checked by SingleStepTests' 80386
  * suite (test/: ssts -m 386).
+ *
+ * The 486 (c->i486: X86_80486, X86_80486SX, X86_80486DX2) is this engine
+ * with what the 486 added: BSWAP, XADD, CMPXCHG, INVD, WBINVD, INVLPG,
+ * CPUID (the DX2's), TR3-TR5, CR0's NE, WP, AM, NW and CD (ET always set),
+ * EFLAGS' AC (and ID with CPUID), the alignment check (#AC at CPL 3 while
+ * AM and AC are set), #MF for the FPU's errors while NE is set (else its
+ * ERROR line, the PC's IRQ 13, as the 386's 387). Its time: the 486's
+ * clocks (Intel's i486 tables: CK()), an index register with a base 1 more,
+ * each prefix 1; memory through an 8 KB cache's tags and a four-write
+ * buffer (the 486's bus, x86_set_cache_bus()) instead of the 386's bus and
+ * prefetch queue.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +78,9 @@ enum { ES = X86_ES, CS = X86_CS, SS = X86_SS, DS = X86_DS, FS = X86_FS, GS = X86
 #define ARITH   (CF | PF | AF | ZF | SF | OF)
 
 #define PE(c)   ((c)->cr0 & X86_CR0_PE)
+
+/* An instruction's clocks: the 386's, the 486's */
+#define CK(a, b)    (c->i486 ? (b) : (a))
 
 /* ---- Widths ----
  * w: 0 bytes, 1 words, 2 doublewords
@@ -188,22 +202,29 @@ static INLINE void set_flag(x86_t *c, uint32_t flag, bool on)
  */
 static uint32_t get_eflags(const x86_t *c)
 {
-    return ((c->eflags & ~ARITH) | arith_flags(c) | 0x0002) & 0x00037FD7 & ~(uint32_t)(X86_RF | X86_VM);
+    return ((c->eflags & ~ARITH) | arith_flags(c) | 0x0002) & (0x00037FD7 | c->eflags_ext) &
+           ~(uint32_t)(X86_RF | X86_VM);
 }
 
 uint32_t x386_get_eflags(const x86_t *c)
 {
-    return ((c->eflags & ~ARITH) | arith_flags(c) | 0x0002) & 0x00037FD7;
+    return ((c->eflags & ~ARITH) | arith_flags(c) | 0x0002) & (0x00037FD7 | c->eflags_ext);
 }
 
+static void ac_update(x86_t *c);
+
 /* POPF/IRET: the bits `mask` allows (IOPL only at CPL 0, IF only at CPL <=
- * IOPL in protected mode; all of them in real mode)
+ * IOPL in protected mode; all of them in real mode); the 486's AC and ID
+ * where the mask has them
  */
 static void set_eflags(x86_t *c, uint32_t f, uint32_t mask)
 {
-    mask &= 0x00037FD5;
+    mask &= 0x00037FD5 | c->eflags_ext;
     c->eflags = (c->eflags & ~mask) | (f & mask) | 0x0002;
     c->lf_op = 0;
+    if (UNLIKELY(c->i486)) {
+        ac_update(c);
+    }
 }
 
 void x386_set_eflags(x86_t *c, uint32_t f)
@@ -277,9 +298,10 @@ static NOINLINE void bus_wr8(x86_t *c, uint32_t lin, uint8_t v)
 }
 
 /* A physical address's page table entry. The table covers 16 MB; past it
- * (the 386DX's 32-bit bus) is the bus's, nothing on the AT, but for the
- * top 64 KB of 4 GB, where its reset begins: the machine's 64 KB below
- * 16 MB, its ROM's copy for the 286's reset
+ * (the 386DX's and 486s' 32-bit bus) is the bus's, nothing on the AT, but
+ * for the top 64 KB of 4 GB, where their reset begins: the BIOS's 64 KB at
+ * F0000h, as a PC's boards alias it there (not the 286's copy below 16 MB:
+ * that would hide the last 64 KB of 15 MB of extended memory)
  */
 static INLINE uintptr_t page_entry(const x86_t *c, uint32_t a)
 {
@@ -287,7 +309,7 @@ static INLINE uintptr_t page_entry(const x86_t *c, uint32_t a)
     if (LIKELY(i < X86_PAGES)) {
         return c->page[i];
     }
-    return a >= 0xFFFF0000u ? c->page[i & (X86_PAGES - 1)] : (uintptr_t)(X86_NO_READ | X86_NO_WRITE);
+    return a >= 0xFFFF0000u ? c->page[0xF0 | (i & 0x0F)] : (uintptr_t)(X86_NO_READ | X86_NO_WRITE);
 }
 
 static INLINE uint8_t phys_rd8(x86_t *c, uint32_t lin)
@@ -391,7 +413,8 @@ static INLINE void phys_wr32(x86_t *c, uint32_t lin, uint32_t v)
  * While CR0's PG is set, linear addresses go through the page directory
  * (CR3) and tables to physical ones: P, R/W, U/S (both levels), A and D
  * set as the 386 does, #PF with CR2 and its error code (P, W, U). The 386
- * checks R/W and U/S for CPL 3's accesses only (no WP), and an access to a
+ * checks R/W and U/S for CPL 3's accesses only (the 486 R/W for the
+ * supervisor's writes too while CR0.WP is set), and an access to a
  * descriptor table, the TSS or an inner stack is the supervisor's (`sv`).
  * A TLB of linear pages caches the walk until CR3 is loaded (a task switch
  * too) or PG changes, as the chip's does.
@@ -408,6 +431,8 @@ typedef struct {
 enum { PTE_P = 0x01, PTE_RW = 0x02, PTE_US = 0x04, PTE_A = 0x20, PTE_D = 0x40 };
 
 #define PG(c)   ((c)->cr0 & X86_CR0_PG)
+/* The 486's WP (the 386's CR0 reads its reserved bits as 1: bit 16 too) */
+#define WP(c)   ((c)->i486 && ((c)->cr0 & X86_CR0_WP))
 
 static void tlb_flush(x86_t *c)
 {
@@ -443,7 +468,7 @@ static NOINLINE uint32_t walk(x86_t *c, uint32_t lin, bool write)
         page_fault(c, lin, err);
     }
     const bool us = (pde & pte & PTE_US) != 0, rw = (pde & pte & PTE_RW) != 0;
-    if (user && (!us || (write && !rw))) {
+    if (user ? !us || (write && !rw) : write && !rw && WP(c)) {
         page_fault(c, lin, err | 1);
     }
     if (!(pde & PTE_A)) {
@@ -468,7 +493,7 @@ static INLINE uint32_t xlate(x86_t *c, uint32_t lin, bool write)
     const tlb_t *t = &((const tlb_t *)c->tlb)[(lin >> 12) & (TLB_N - 1)];
     if (LIKELY(t->tag == ((lin & ~0xFFFu) | 1))) {
         const bool user = c->cpl == 3 && !c->sv;
-        if (LIKELY((!user || (t->user && (!write || t->rw))) && (!write || t->dirty))) {
+        if (LIKELY((!user || t->user) && (!write || (t->dirty && (t->rw || (!user && !WP(c))))))) {
             return t->phys | (lin & 0xFFF);
         }
     }
@@ -510,6 +535,191 @@ static NOINLINE void paged_wr(x86_t *c, uint32_t lin, uint32_t v, int n)
     for (int i = 0; i < n; i++) {
         uint32_t a = lin + i;
         phys_wr8(c, ((a ^ lin) & ~0xFFFu) ? pa1 + (a & 0xFFF) : pa0 + i, (uint8_t)(v >> (8 * i)));
+    }
+}
+
+/* ---- The 486's cache and bus (time only) ----
+ *
+ * 8 KB, four ways of 128 sets of 16-byte lines, pseudo-LRU, by physical
+ * address; written through, no line taken for a write that misses. A read
+ * that misses waits for the bus (the write buffer's writes first), takes
+ * the first transfer of its line's fill (fill_first, the data it wants)
+ * and leaves the bus busy with the other three (fill_burst each); code
+ * waits for one more. Writes go through a buffer of four: each takes the
+ * bus for wr_bus, the CPU waits only for a slot. Not cached: the slow
+ * window (the ISA bus's video memory: its transfers slow_clk more each,
+ * 16 bits wide) and everything while CR0.CD is set. Intel's clocks count a
+ * hit; an access across a doubleword 3 more (two cycles).
+ */
+
+#define CACHE_SETS  128
+
+typedef struct {
+    uint32_t tag[CACHE_SETS][4];    /* the line's address >> 4, plus 1 (0: empty) */
+    uint8_t lru[CACHE_SETS];        /* the pseudo-LRU tree: bit 0 the pair, 1 and 2 the way in it */
+} cache_t;
+
+static void cache_clear(x86_t *c)
+{
+    if (c->cache) {
+        memset(c->cache, 0, sizeof(cache_t));
+    }
+    c->code_line = ~0u;
+}
+
+static INLINE void cache_touch(cache_t *k, uint32_t set, int w)
+{
+    /* the tree points away from the way used */
+    uint8_t t = k->lru[set];
+    if (w < 2) {
+        t = (uint8_t)((t & ~3u) | 1 | (w == 0 ? 2 : 0));
+    } else {
+        t = (uint8_t)((t & ~5u) | (w == 2 ? 4 : 0));
+    }
+    k->lru[set] = t;
+}
+
+static INLINE int cache_way(const cache_t *k, uint32_t line)
+{
+    const uint32_t *t = k->tag[line & (CACHE_SETS - 1)], want = line + 1;
+    return t[0] == want ? 0 : t[1] == want ? 1 : t[2] == want ? 2 : t[3] == want ? 3 : -1;
+}
+
+static INLINE bool uncached(const x86_t *c, uint32_t pa)
+{
+    return pa - c->slow_lo < c->slow_n || (c->cr0 & X86_CR0_CD);
+}
+
+/* A read that missed (or isn't cached): `more` bursts past the first
+ * transfer before the CPU goes on
+ */
+static NOINLINE void read_miss(x86_t *c, uint32_t pa, int w, int more)
+{
+    const int32_t start = c->bus_free > c->clk ? c->bus_free : c->clk;
+    if (uncached(c, pa)) {
+        int t = c->fill_first;
+        if (pa - c->slow_lo < c->slow_n) {
+            t += (w == 2 ? 2 : 1) * c->slow_clk;
+        }
+        c->clk = start + t;
+        c->bus_free = start + t;
+        return;
+    }
+    cache_t *k = c->cache;
+    const uint32_t line = pa >> 4, set = line & (CACHE_SETS - 1);
+    const uint8_t t = k->lru[set];
+    const int victim = (t & 1) ? ((t & 4) ? 3 : 2) : ((t & 2) ? 1 : 0);
+    k->tag[set][victim] = line + 1;
+    cache_touch(k, set, victim);
+    c->clk = start + c->fill_first + more * c->fill_burst;
+    c->bus_free = start + c->fill_first + 3 * c->fill_burst;
+}
+
+static INLINE void cache_read(x86_t *c, uint32_t pa, int w)
+{
+    cache_t *k = c->cache;
+    const uint32_t line = pa >> 4;
+    const int way = cache_way(k, line);
+    if (LIKELY(way >= 0)) {
+        cache_touch(k, line & (CACHE_SETS - 1), way);
+        return;
+    }
+    read_miss(c, pa, w, 0);
+}
+
+/* A write: the cache's copy if it has the line, and the bus through the
+ * buffer
+ */
+static INLINE void cache_write(x86_t *c, uint32_t pa, int w)
+{
+    cache_t *k = c->cache;
+    const uint32_t line = pa >> 4;
+    const int way = cache_way(k, line);
+    if (way >= 0) {
+        cache_touch(k, line & (CACHE_SETS - 1), way);
+    }
+    if (c->wb[c->wb_i] > c->clk) {
+        c->clk = c->wb[c->wb_i];    /* (the buffer full: until its oldest is written) */
+    }
+    int t = c->wr_bus;
+    if (UNLIKELY(pa - c->slow_lo < c->slow_n)) {
+        t += (w == 2 ? 2 : 1) * c->slow_clk;
+    }
+    c->bus_free = (c->bus_free > c->clk ? c->bus_free : c->clk) + t;
+    c->wb[c->wb_i] = c->bus_free;
+    c->wb_i = (uint8_t)((c->wb_i + 1) & 3);
+}
+
+static NOINLINE void access_split(x86_t *c, uint32_t pa, int w, bool wr)
+{
+    /* across a doubleword: two cycles, 3 clocks more, each line its own */
+    c->clk += 3;
+    const uint32_t end = pa + (1u << w) - 1;
+    if (wr) {
+        cache_write(c, pa, w);
+        if ((end ^ pa) & ~15u) {
+            cache_write(c, end, w);
+        }
+    } else {
+        cache_read(c, pa, w);
+        if ((end ^ pa) & ~15u) {
+            cache_read(c, end, w);
+        }
+    }
+}
+
+/* A data access's time on the 486 (pa physical) */
+static INLINE void access_time(x86_t *c, uint32_t pa, int w, bool wr)
+{
+    if (UNLIKELY(w != 0 && (pa & 3) + (1u << w) > 4)) {
+        access_split(c, pa, w, wr);
+    } else if (wr) {
+        cache_write(c, pa, w);
+    } else {
+        cache_read(c, pa, w);
+    }
+}
+
+/* The instruction's code: the lines of its first and last bytes (inside
+ * the code window, physical through win_phys), each looked up only when
+ * it isn't the line looked up last; a miss waits for its line's first two
+ * transfers
+ */
+static NOINLINE void code_miss(x86_t *c, uint32_t line)
+{
+    c->code_line = line;
+    cache_t *k = c->cache;
+    const int way = cache_way(k, line);
+    if (way >= 0) {
+        cache_touch(k, line & (CACHE_SETS - 1), way);
+        return;
+    }
+    read_miss(c, line << 4, 2, 1);
+}
+
+static INLINE void code_time(x86_t *c, uint32_t ip, uint32_t last)
+{
+    if (UNLIKELY(ip - c->win_lo >= c->win_n)) {
+        return;                     /* (from the bus, or the window gone: not timed) */
+    }
+    const uint32_t l0 = (c->win_phys + ip) >> 4;
+    if (UNLIKELY(l0 != c->code_line)) {
+        code_miss(c, l0);
+    }
+    if (last - c->win_lo < c->win_n) {
+        const uint32_t l1 = (c->win_phys + last) >> 4;
+        if (UNLIKELY(l1 != c->code_line)) {
+            code_miss(c, l1);
+        }
+    }
+}
+
+/* The run's clocks start again at 0: the bus's and the buffer's ends too */
+static void bus_rebase(x86_t *c, int32_t ran)
+{
+    c->bus_free = c->bus_free > ran ? c->bus_free - ran : 0;
+    for (int i = 0; i < 4; i++) {
+        c->wb[i] = c->wb[i] > ran ? c->wb[i] - ran : 0;
     }
 }
 
@@ -593,8 +803,9 @@ static inline uint32_t write_hi(const x86_t *c, const x86_seg_t *g)
 static NOINLINE void seg_window(x86_t *c, x86_seg_t *g)
 {
     g->stale = false;
-    if (PG(c)) {
-        g->rd_lim = g->wr_lim = 0;      /* (paging: every access through the TLB) */
+    if (PG(c) || c->ac_armed) {
+        g->rd_lim = g->wr_lim = 0;      /* (paging: every access through the TLB; the
+                                           alignment check: through the slow paths) */
         return;
     }
     const uint32_t cap = g->rhi < 0x100000 ? g->rhi + 1 : 0x100000;    /* (1 MB at most) */
@@ -654,6 +865,28 @@ static INLINE void seg_stale(x86_seg_t *g)
     g->stale = true;
 }
 
+/* The 486's alignment check is armed while CR0.AM and EFLAGS.AC are both
+ * set: the segments lose their windows, so every access takes the slow
+ * paths, which check it at CPL 3 (#AC, interrupt 17)
+ */
+static void ac_update(x86_t *c)
+{
+    const bool armed = (c->cr0 & X86_CR0_AM) && (c->eflags & X86_AC);
+    if (armed != c->ac_armed) {
+        c->ac_armed = armed;
+        for (int s = 0; s < 6; s++) {
+            seg_stale(&c->seg[s]);
+        }
+    }
+}
+
+static NOINLINE void align_check(x86_t *c, uint32_t lin, int n)
+{
+    if (n > 1 && (lin & (uint32_t)(n - 1)) && c->cpl == 3 && !c->sv) {
+        fault_err(c, 17, 0);
+    }
+}
+
 /* An access of n bytes at off inside [lo, hi] (32 bits: no wrap) */
 static INLINE bool inside(uint32_t off, int n, uint32_t lo, uint32_t hi)
 {
@@ -677,7 +910,20 @@ static INLINE void bus_time(x86_t *c, uint32_t lin, int w)
     c->clk += extra;
     c->busy = (uint16_t)(c->busy + 2 + extra);
 }
-#define BUS(c, g, off, w)   bus_time(c, (g)->base + (off), w)
+
+/* The 386's bus, or the 486's cache (with paging: after the translation,
+ * in rd_slow() and wr_slow())
+ */
+static INLINE void data_time(x86_t *c, uint32_t lin, int w, bool wr)
+{
+    if (LIKELY(!c->i486)) {
+        bus_time(c, lin, w);
+    } else if (!PG(c)) {
+        access_time(c, lin & c->addr_mask, w, wr);
+    }
+}
+#define BUS(c, g, off, w)   data_time(c, (g)->base + (off), w, false)
+#define BUSW(c, g, off, w)  data_time(c, (g)->base + (off), w, true)
 
 static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
 {
@@ -698,6 +944,12 @@ static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
         limit_fault(c, s);
     }
     uint32_t lin = g->base + off;
+    if (UNLIKELY(c->ac_armed)) {
+        align_check(c, lin, n);
+    }
+    if (c->i486 && PG(c)) {
+        access_time(c, xlate(c, lin, false) & c->addr_mask, n >> 1, false);
+    }
     switch (n) {
     case 1: return mem_rd8(c, lin);
     case 2: return mem_rd16(c, lin);
@@ -708,7 +960,7 @@ static NOINLINE uint32_t rd_slow(x86_t *c, int s, uint32_t off, int n)
 static NOINLINE void wr_slow(x86_t *c, int s, uint32_t off, uint32_t v, int n)
 {
     x86_seg_t *g = &c->seg[s];
-    BUS(c, g, off, n >> 1);
+    BUSW(c, g, off, n >> 1);
     if (g->stale) {
         seg_window(c, g);
         if (off < g->wr_lim && g->wr_lim - off >= (uint32_t)n) {
@@ -723,6 +975,12 @@ static NOINLINE void wr_slow(x86_t *c, int s, uint32_t off, uint32_t v, int n)
         limit_fault(c, s);
     }
     uint32_t lin = g->base + off;
+    if (UNLIKELY(c->ac_armed)) {
+        align_check(c, lin, n);
+    }
+    if (c->i486 && PG(c)) {
+        access_time(c, xlate(c, lin, true) & c->addr_mask, n >> 1, true);
+    }
     switch (n) {
     case 1: mem_wr8(c, lin, (uint8_t)v); break;
     case 2: mem_wr16(c, lin, (uint16_t)v); break;
@@ -766,7 +1024,7 @@ static INLINE void wr8(x86_t *c, int s, uint32_t off, uint8_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim)) {
-        BUS(c, g, off, 0);
+        BUSW(c, g, off, 0);
         ((uint8_t *)g->host)[off] = v;
         return;
     }
@@ -777,7 +1035,7 @@ static INLINE void wr16(x86_t *c, int s, uint32_t off, uint16_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim - 1 && g->wr_lim > 1)) {
-        BUS(c, g, off, 1);
+        BUSW(c, g, off, 1);
         uint8_t *p = (uint8_t *)g->host + off;
         p[0] = (uint8_t)v;
         p[1] = (uint8_t)(v >> 8);
@@ -790,7 +1048,7 @@ static INLINE void wr32(x86_t *c, int s, uint32_t off, uint32_t v)
 {
     const x86_seg_t *g = &c->seg[s];
     if (LIKELY(off < g->wr_lim - 3 && g->wr_lim > 3)) {
-        BUS(c, g, off, 2);
+        BUSW(c, g, off, 2);
         uint8_t *p = (uint8_t *)g->host + off;
         p[0] = (uint8_t)v;
         p[1] = (uint8_t)(v >> 8);
@@ -938,6 +1196,7 @@ static NOINLINE uint8_t fetch_slow(x86_t *c, uint32_t ip)
     uintptr_t host = (e & ~(uintptr_t)0xFFF) + (lin & 0xFFF);
     c->win_lo = ip;
     c->win_n = n;
+    c->win_phys = lin - ip;
     c->win_base = host - ip;
     c->win_end = host + n;
     c->fetch[0] = host + 1;
@@ -1069,7 +1328,8 @@ typedef struct {
 /* The effective address. 16-bit forms as the 8086's, the offset wrapping
  * at 64 KB; 32-bit ones with the SIB byte and 32-bit displacements. The
  * SIB rows with no index (100) but a scale: the 386EX scales the base
- * (the suite's hardware does so; Intel's tables leave them out).
+ * (the suite's hardware does so; Intel's tables leave them out). The 486
+ * takes a clock more for a base with an index.
  */
 static INLINE void decode(x86_t *c, code_t *q, modrm_t *m, int so, bool a32)
 {
@@ -1108,6 +1368,9 @@ static INLINE void decode(x86_t *c, code_t *q, modrm_t *m, int so, bool a32)
             off += fetch16(c, q);
         }
         off &= 0xFFFF;
+        if (m->rm < 4) {
+            c->clk += c->i486;      /* ([BX+SI] and the like) */
+        }
     } else {
         if (m->rm == 4) {
             uint8_t sib = fetch8(c, q);
@@ -1122,6 +1385,9 @@ static INLINE void decode(x86_t *c, code_t *q, modrm_t *m, int so, bool a32)
             }
             if (index != 4) {
                 off += R32(index) << scale;
+                if (!(base == 5 && m->mod == 0)) {
+                    c->clk += c->i486;
+                }
             } else if (scale != 0 && !(base == 5 && m->mod == 0)) {
                 off = off << scale;     /* (the undefined rows: the base scaled) */
             }
@@ -1400,6 +1666,15 @@ static uint32_t muldiv_clocks(int op, uint32_t v, int w)
 {
     static const uint8_t div[2][3] = { { 14, 22, 38 }, { 19, 27, 43 } };
     return op < 6 ? mul_clocks(v, op == 5, w) : div[op == 7][w];
+}
+
+/* The 486's: MUL and IMUL 13 to 18, 26, 42 by the multiplier (the 386's
+ * early out, 4 more), DIV and IDIV fixed; a memory operand none more
+ */
+static uint32_t muldiv486_clocks(int op, uint32_t v, int w)
+{
+    static const uint8_t div[2][3] = { { 16, 24, 40 }, { 19, 27, 43 } };
+    return op < 6 ? mul_clocks(v, op == 5, w) + 4 : div[op == 7][w];
 }
 
 static void muldiv(x86_t *c, int op, uint32_t v, int w)
@@ -1689,7 +1964,7 @@ static INLINE void jump(x86_t *c, code_t *q, uint32_t ip)
     if (UNLIKELY(ip > g->rhi || ip < g->rlo)) {
         fault(c, 13);
     }
-    c->clk += M_NEXT;
+    c->clk += CK(M_NEXT, 0);
     c->flush = true;                /* (the queue starts again at the target) */
     if (LIKELY(ip - c->win_lo < c->win_n)) {
         q->base = c->win_base;
@@ -1981,7 +2256,7 @@ static NOINLINE void pm_load_seg(x86_t *c, int s, uint16_t sel)
         present(c, &d, sel);
     }
     set_seg(c, g, sel, &d);
-    c->clk += 16;
+    c->clk += CK(16, 6);
 }
 
 /* x86_load_seg() between runs (the BIOS, the debugger): no faults */
@@ -2189,7 +2464,7 @@ static NOINLINE void task_switch(x86_t *c, uint16_t sel, desc_t *d, int kind)
         nfl |= X86_NT;
     }
     c->eflags = 0x0002;
-    set_eflags(c, nfl, (n32 ? 0x00037FD5u : 0x7FD5u));
+    set_eflags(c, nfl, (n32 ? 0x00037FD5u | c->eflags_ext : 0x7FD5u));
     set_ip(c, nip);
     c->eip0 = c->eip;
     c->esp0 = ESP;
@@ -2275,7 +2550,7 @@ static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uin
         }
         set_cs(c, sel, &d, cpl);
         set_ip(c, off);
-        c->clk += call ? 34 : 27;
+        c->clk += CK(call ? 34 : 27, 2);
         return;
     }
     const int type = a & 0x1F;
@@ -2293,7 +2568,7 @@ static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uin
         } else {
             task_switch(c, sel, &d, call ? SW_CALL : SW_JMP);
         }
-        c->clk += 300;
+        c->clk += CK(300, 200);
         return;
     }
     /* The call gate's code segment */
@@ -2323,7 +2598,7 @@ static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uin
         }
         set_cs(c, tsel, &t, cpl);
         set_ip(c, toff);
-        c->clk += call ? 52 : 45;
+        c->clk += CK(call ? 52 : 45, 17);
         return;
     }
     /* To a more privileged level: its stack from the TSS, the parameters
@@ -2369,7 +2644,7 @@ static NOINLINE void pm_far(x86_t *c, uint16_t sel, uint32_t off, bool call, uin
     sp_set(c, p);
     set_cs(c, tsel, &t, tdpl);
     set_ip(c, toff);
-    c->clk += 86 + 4 * count;
+    c->clk += CK(86 + 4 * count, 51 + 4 * count);
 }
 
 /* The return CS checked (RETF, IRET): its descriptor */
@@ -2395,7 +2670,7 @@ static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
             fault_err(c, 10, SEL(link));
         }
         task_switch(c, link, &d, SW_IRET);
-        c->clk += 300;
+        c->clk += CK(300, 200);
         return;
     }
     const int size = o32 ? 4 : 2, n = iret ? 3 : 2;
@@ -2415,7 +2690,7 @@ static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
         for (int i = 0; i < 6; i++) {
             v[i] = stack_rdw(c, (sp + 12 + 4u * i) & mask, 4);
         }
-        set_eflags(c, fl, 0x00037FD5);
+        set_eflags(c, fl, 0x00037FD5 | c->eflags_ext);
         v86_seg(c, CS, csel);
         v86_seg(c, SS, (uint16_t)v[1]);
         v86_seg(c, ES, (uint16_t)v[2]);
@@ -2425,13 +2700,13 @@ static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
         c->cpl = 3;
         ESP = v[0];
         set_ip(c, ip & 0xFFFF);
-        c->clk += 60;
+        c->clk += CK(60, 21);
         return;
     }
     desc_t d;
     return_cs(c, csel, &d);
     const int cpl = c->cpl, rpl = csel & 3;
-    const uint32_t fmask = o32 ? 0x00017FD5u : 0x7FD5u;
+    const uint32_t fmask = o32 ? 0x00017FD5u | c->eflags_ext : 0x7FD5u;
     if (rpl == cpl) {
         if (ip > d_limit(&d)) {
             fault(c, 13);
@@ -2442,7 +2717,7 @@ static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
         if (iret) {
             set_pm_flags(c, fl, fmask, cpl);
         }
-        c->clk += iret ? 38 : 32;
+        c->clk += CK(iret ? 38 : 32, 5);
         return;
     }
     /* To an outer level: its SS:ESP from the stack too */
@@ -2468,7 +2743,7 @@ static NOINLINE void pm_return(x86_t *c, uint16_t imm, bool iret, bool o32)
     null_outer(c, DS);
     null_outer(c, FS);
     null_outer(c, GS);
-    c->clk += 68;
+    c->clk += CK(68, 20);
 }
 
 /* An interrupt in protected mode, through the IDT's gate: software ones
@@ -2498,7 +2773,7 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
         if (has_error) {
             push(c, error, (c->tr.access & 0x08) != 0);
         }
-        c->clk += 300;
+        c->clk += CK(300, 200);
         return;
     }
     const uint16_t tsel = g_sel(&g);
@@ -2533,7 +2808,7 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
         }
         sp_set(c, p);
         set_cs(c, tsel, &t, cpl);
-        c->clk += 59;
+        c->clk += CK(59, 44);
     } else {
         uint16_t nss;
         uint32_t nsp;
@@ -2577,7 +2852,7 @@ static NOINLINE void pm_interrupt(x86_t *c, uint8_t n, bool soft, bool has_error
             null_seg(&c->seg[FS], 0);
             null_seg(&c->seg[GS], 0);
         }
-        c->clk += 99;
+        c->clk += CK(99, v86 ? 82 : 71);
     }
     c->eflags &= ~(uint32_t)(TF | X86_NT | X86_RF | X86_VM);
     if (type == T_INT16 || type == T_INT32) {
@@ -2743,11 +3018,12 @@ static NOINLINE void interrupt(x86_t *c, uint8_t n)
 }
 
 /* An interrupt's clocks (Intel's INT n): real mode's own, a protected-mode
- * gate's 59, from V86 mode 119 (read before it: the handler's mode differs)
+ * gate's 59, from V86 mode 119 (read before it: the handler's mode differs);
+ * the 486's protected mode counted by the gate's kind in pm_interrupt()
  */
 static uint32_t int_clk(const x86_t *c, uint32_t real)
 {
-    return !PE(c) ? real : VM86(c) ? 119 : 59;
+    return !PE(c) ? real : c->i486 ? 0 : VM86(c) ? 119 : 59;  /* (the 486's: pm_interrupt()'s) */
 }
 
 /* INT n, INT 3, INTO: protected mode checks the gate's DPL */
@@ -2814,10 +3090,13 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, boo
 #define COUNT_DEC do { if (a32) ECX--; else CX--; } while (0)
     (void)amask;
     /* Intel's clocks: alone; repeated, a start and each round (MOVS CMPS
-     * STOS LODS SCAS INS OUTS)
+     * STOS LODS SCAS INS OUTS); the 386's, the 486's (its INS and OUTS in
+     * protected mode below)
      */
-    static const uint8_t once[7] = { 7, 10, 4, 5, 7, 15, 14 }, start[7] = { 7, 5, 5, 5, 5, 13, 12 },
-                         round[7] = { 4, 9, 5, 6, 8, 6, 5 };
+    static const uint8_t once_t[2][7] = { { 7, 10, 4, 5, 7, 15, 14 }, { 7, 8, 5, 5, 6, 17, 17 } },
+                         start_t[2][7] = { { 7, 5, 5, 5, 5, 13, 12 }, { 12, 7, 7, 7, 7, 16, 17 } },
+                         round_t[2][7] = { { 4, 9, 5, 6, 8, 6, 5 }, { 3, 7, 4, 4, 5, 8, 5 } };
+    const uint8_t *once = once_t[c->i486], *start = start_t[c->i486], *round = round_t[c->i486];
     int k;
     switch (op & 0xFE) {
     case 0xA4: k = 0; break;
@@ -2830,10 +3109,11 @@ static NOINLINE void string_op(x86_t *c, uint8_t op, int rep, int so, int w, boo
     }
     uint32_t alone = once[k], each = round[k];
     if (k >= 5) {                   /* INS, OUTS: as IN and OUT go */
-        alone = io_clk(c, once[k], once[k] - 6, once[k] + 14);
+        alone = c->i486 ? io_clk(c, 17, 10, 32) : io_clk(c, once[k], once[k] - 6, once[k] + 14);
     }
     if (rep) {
-        c->clk += k >= 5 ? io_clk(c, start[k], start[k] - 6, start[k] + 14) : start[k];
+        c->clk += k < 5 ? start[k] : !c->i486 ? io_clk(c, start[k], start[k] - 6, start[k] + 14) :
+                  k == 5 ? io_clk(c, 16, 10, 30) : io_clk(c, 17, 11, 31);
     }
     for (;;) {
         if (rep && COUNT == 0) {
@@ -2954,9 +3234,22 @@ static void bit_op(x86_t *c, const modrm_t *m, int op, uint32_t bit, bool imm, i
 
 static void set_cr0(x86_t *c, uint32_t v)
 {
-    /* PE MP EM TS ET and PG; the reserved bits as they read */
     const uint32_t was = c->cr0;
-    c->cr0 = (c->cr0 & 0x7FFFFFE0) | (v & 0x8000001F);
+    if (c->i486) {
+        /* PE MP EM TS NE WP AM NW CD PG, ET always set; PG without PE or
+         * NW without CD: #GP(0)
+         */
+        if (((v & X86_CR0_PG) && !(v & X86_CR0_PE)) || ((v & X86_CR0_NW) && !(v & X86_CR0_CD))) {
+            fault_err(c, 13, 0);
+        }
+        c->cr0 = (v & 0xE005002Fu) | X86_CR0_ET;
+        if ((was ^ c->cr0) & X86_CR0_AM) {
+            ac_update(c);
+        }
+    } else {
+        /* PE MP EM TS ET and PG; the reserved bits as they read */
+        c->cr0 = (c->cr0 & 0x7FFFFFE0) | (v & 0x8000001F);
+    }
     if (!(c->cr0 & X86_CR0_PE)) {
         c->cpl = 0;                 /* real mode again: the segments keep their caches */
     }
@@ -2972,6 +3265,79 @@ static void set_cr0(x86_t *c, uint32_t v)
 
 /* ---- The instruction ---- */
 
+/* The FPU's instructions that don't wait for it (FNINIT, FNCLEX, FNSTSW,
+ * FNSTCW, FNSTENV, FNSAVE, FNENI, FNDISI, FSETPM): no #MF before them
+ */
+static bool fpu_waits(uint8_t op, const modrm_t *m)
+{
+    if (m->mod == 3) {
+        return !((op == 0xDB || op == 0xDF) && m->reg == 4);
+    }
+    return !((op == 0xD9 || op == 0xDD) && m->reg >= 6);
+}
+
+/* The 486's FPU clocks (Intel's i486 tables, a range's typical middle;
+ * a memory operand from the cache)
+ */
+static int fpu486_clocks(const x86_t *c, uint8_t op, const modrm_t *m)
+{
+    static const uint8_t arith[8] = { 10, 16, 4, 4, 10, 10, 73, 73 };  /* FADD FMUL FCOM FCOMP FSUB FSUBR FDIV FDIVR */
+    static const uint8_t iarith32[8] = { 22, 23, 16, 16, 22, 22, 85, 85 };
+    static const uint8_t iarith16[8] = { 24, 25, 17, 17, 24, 24, 87, 87 };
+    const int r = m->reg;
+    const bool pm = PE(c) && !VM86(c);
+    if (m->mod != 3) {
+        switch (op) {
+        case 0xD8: return r == 1 ? 11 : arith[r];                   /* m32real */
+        case 0xDC: return r == 1 ? 14 : arith[r];                   /* m64real */
+        case 0xDA: return iarith32[r];
+        case 0xDE: return iarith16[r];
+        case 0xD9: {
+            static const uint8_t t[8] = { 3, 3, 7, 7, 44, 4, 67, 3 };  /* FLD FST FSTP FLDENV FLDCW FSTENV FSTCW */
+            return r == 4 ? (pm ? 34 : 44) : r == 6 ? (pm ? 56 : 67) : t[r];
+        }
+        case 0xDB: {
+            static const uint8_t t[8] = { 11, 3, 31, 31, 3, 6, 3, 6 };   /* FILD FIST FISTP FLD m80 FSTP m80 */
+            return t[r];
+        }
+        case 0xDD: {
+            static const uint8_t t[8] = { 3, 3, 8, 8, 131, 3, 154, 3 };  /* FLD FST FSTP FRSTOR FSAVE FSTSW */
+            return r == 4 ? (pm ? 120 : 131) : r == 6 ? (pm ? 143 : 154) : t[r];
+        }
+        default: {
+            static const uint8_t t[8] = { 14, 3, 31, 31, 75, 13, 175, 31 };  /* FILD FIST FISTP FBLD FILD m64 FBSTP FISTP m64 */
+            return t[r];
+        }
+        }
+    }
+    switch (op) {
+    case 0xD8: case 0xDC: case 0xDE:
+        return op == 0xDE && r == 3 ? 5 : arith[r];                 /* (FCOMPP) */
+    case 0xD9:
+        switch (r) {
+        case 0: case 1: return 4;                                   /* FLD ST(i), FXCH */
+        case 4: {
+            static const uint8_t t[8] = { 6, 3, 3, 3, 4, 8, 3, 3 };  /* FCHS FABS FTST FXAM */
+            return t[m->rm];
+        }
+        case 5: return m->rm == 0 || m->rm == 6 ? 4 : 8;            /* FLD1, FLDZ; the constants */
+        case 6: {
+            static const uint16_t t[8] = { 242, 311, 244, 289, 19, 94, 3, 3 };  /* F2XM1 FYL2X FPTAN FPATAN FXTRACT FPREM1 FDECSTP FINCSTP */
+            return t[m->rm];
+        }
+        case 7: {
+            static const uint16_t t[8] = { 84, 313, 85, 292, 29, 31, 241, 241 };  /* FPREM FYL2XP1 FSQRT FSINCOS FRNDINT FSCALE FSIN FCOS */
+            return t[m->rm];
+        }
+        default: return 3;
+        }
+    case 0xDA: return 5;                                            /* FUCOMPP */
+    case 0xDB: return m->rm == 3 ? 17 : m->rm == 2 ? 7 : 3;          /* FNINIT, FNCLEX */
+    case 0xDD: return r == 4 || r == 5 ? 4 : 3;                     /* FUCOM(P); FFREE, FST(P) ST(i) */
+    default: return 3;                                              /* FSTSW AX */
+    }
+}
+
 static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m, bool o32)
 {
     if (c->cr0 & (X86_CR0_EM | X86_CR0_TS)) {
@@ -2979,6 +3345,10 @@ static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m, bool o32)
     }
     if (!c->has_fpu) {
         return;
+    }
+    const bool ne = c->i486 && (c->cr0 & X86_CR0_NE);
+    if (ne && c->fpu.error && fpu_waits(op, m)) {
+        fault(c, 16);               /* (#MF: the 486's own report, at the next waiting instruction) */
     }
     uint8_t buf[108];
     int rd = 0, wr = 0;
@@ -2989,13 +3359,44 @@ static NOINLINE void esc_fpu(x86_t *c, uint8_t op, const modrm_t *m, bool o32)
         }
     }
     bool error = c->fpu.error;
-    c->clk += x87_exec(c, op, m->mod, m->reg, m->rm, buf, m->off, c->seg[m->seg].sel, o32);
+    const int t = x87_exec(c, op, m->mod, m->reg, m->rm, buf, m->off, c->seg[m->seg].sel, o32);
+    c->clk += c->i486 ? fpu486_clocks(c, op, m) : t;
     for (int i = 0; i < wr; i++) {
         wr8(c, m->seg, m->off + i, buf[i]);
     }
-    if (c->fpu.error != error && c->bus.fpu_error) {
+    /* (the ERROR line: with NE the 486 reports by #MF instead) */
+    if (c->fpu.error != error && c->bus.fpu_error && (!c->fpu.error || !ne)) {
         c->bus.fpu_error(c->bus.ctx, c->fpu.error);
     }
+}
+
+/* INVLPG: the TLB's entry for the page, if it has it */
+static void invlpg(x86_t *c, uint32_t lin)
+{
+    tlb_t *t = &((tlb_t *)c->tlb)[(lin >> 12) & (TLB_N - 1)];
+    if (t->tag == ((lin & ~0xFFFu) | 1)) {
+        t->tag = 0;
+    }
+    c->win_n = 0;
+    c->resync = true;
+}
+
+/* CPUID (the 486DX2): leaf 0 the highest leaf and "GenuineIntel", leaf 1
+ * (and beyond: the highest's) family 4, model 3 (the DX2), stepping 5, the
+ * FPU its only feature
+ */
+static void cpuid(x86_t *c)
+{
+    if (EAX == 0) {
+        EAX = 1;
+        EBX = 0x756E6547;           /* "Genu" */
+        EDX = 0x49656E69;           /* "ineI" */
+        ECX = 0x6C65746E;           /* "ntel" */
+        return;
+    }
+    EAX = 0x435;
+    EBX = ECX = 0;
+    EDX = c->has_fpu ? 1 : 0;
 }
 
 static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool lock);
@@ -3038,6 +3439,7 @@ dispatch:
     case 0xF2: case 0xF3:
         rep = op;
     prefix:
+        c->clk += c->i486;          /* (the 486 decodes a prefix a clock) */
         if (!capped) {
             /* Prefixes make an instruction longer than 15 bytes: the fast
              * reads cut at its 15th (back after it: resync)
@@ -3077,7 +3479,8 @@ dispatch:
                 set_rm(c, &m, v, w);
             }
         }
-        c->clk += m.mod == 3 ? 2 : (op & 2) ? 6 : aop == 7 ? 5 : 7;    /* (r, r/m 6; CMP r/m, r 5) */
+        c->clk += CK(m.mod == 3 ? 2 : (op & 2) ? 6 : aop == 7 ? 5 : 7,    /* (r, r/m 6; CMP r/m, r 5) */
+                     m.mod == 3 ? 1 : (op & 2) || aop == 7 ? 2 : 3);
         break;
     }
     ALU(4) ALU(5) {
@@ -3089,7 +3492,7 @@ dispatch:
         if (aop != 7) {
             reg_set(c, 0, v, w);
         }
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     }
 #undef ALU
@@ -3099,7 +3502,7 @@ dispatch:
             undefined(c);
         }
         push_sreg(c, c->seg[(op >> 3) & 3].sel, o32);
-        c->clk += 2;
+        c->clk += CK(2, 3);
         break;
     case 0x07: case 0x17: case 0x1F: {              /* POP seg */
         if (lock) {
@@ -3113,37 +3516,37 @@ dispatch:
         if (s == SS) {
             c->inhibit = true;
         }
-        c->clk += PE(c) && !VM86(c) ? 21 : 7;
+        c->clk += CK(PE(c) && !VM86(c) ? 21 : 7, 3);      /* (the 486's protected mode: pm_load_seg()) */
         break;
     }
     case 0x0F:
         op_0f(c, q, so, o32, a32, lock);
         break;
-    case 0x27: if (lock) undefined(c); daa(c); c->clk += 4; break;
-    case 0x2F: if (lock) undefined(c); das(c); c->clk += 4; break;
-    case 0x37: if (lock) undefined(c); aaa(c); c->clk += 4; break;
-    case 0x3F: if (lock) undefined(c); aas(c); c->clk += 4; break;
+    case 0x27: if (lock) undefined(c); daa(c); c->clk += CK(4, 2); break;
+    case 0x2F: if (lock) undefined(c); das(c); c->clk += CK(4, 2); break;
+    case 0x37: if (lock) undefined(c); aaa(c); c->clk += CK(4, 3); break;
+    case 0x3F: if (lock) undefined(c); aas(c); c->clk += CK(4, 3); break;
 
     case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
         if (lock) {
             undefined(c);
         }
         reg_set(c, op & 7, inc(c, reg_get(c, op & 7, OW), OW), OW);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
         if (lock) {
             undefined(c);
         }
         reg_set(c, op & 7, dec(c, reg_get(c, op & 7, OW), OW), OW);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
         if (lock) {
             undefined(c);
         }
         push(c, reg_get(c, op & 7, OW), o32);       /* (PUSH SP: the value before) */
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
         if (lock) {
@@ -3151,7 +3554,7 @@ dispatch:
         }
         v = pop(c, o32);
         reg_set(c, op & 7, v, OW);
-        c->clk += 4;
+        c->clk += CK(4, 1);
         break;
     case 0x60: {                                    /* PUSHA, PUSHAD */
         if (lock) {
@@ -3167,7 +3570,7 @@ dispatch:
             wrw(c, SS, at, val, OW);
         }
         sp_set(c, (sp - 8 * n) & sp_mask(c));
-        c->clk += 18;
+        c->clk += CK(18, 11);
         break;
     }
     case 0x61: {                                    /* POPA, POPAD */
@@ -3191,7 +3594,7 @@ dispatch:
         if (o32 && !stack32(c)) {
             ESP = (ESP & 0xFFFF) | (esp_image & 0xFFFF0000);
         }
-        c->clk += 24;
+        c->clk += CK(24, 9);
         break;
     }
     case 0x62: {                                    /* BOUND */
@@ -3215,7 +3618,7 @@ dispatch:
         if (idx < lo || idx > hi) {
             fault(c, 5);
         }
-        c->clk += 10;
+        c->clk += CK(10, 7);
         break;
     }
     case 0x63: {                                    /* ARPL: protected mode */
@@ -3231,7 +3634,7 @@ dispatch:
         } else {
             c->eflags &= ~(uint32_t)ZF;
         }
-        c->clk += 20;
+        c->clk += CK(20, 9);
         break;
     }
     case 0x68:
@@ -3239,14 +3642,14 @@ dispatch:
             undefined(c);
         }
         push(c, fetchw(c, q, o32), o32);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0x6A:
         if (lock) {
             undefined(c);
         }
         push(c, (uint32_t)(int32_t)(int8_t)fetch8(c, q), o32);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0x69: case 0x6B: {                         /* IMUL r, r/m, imm */
         if (lock) {
@@ -3256,7 +3659,8 @@ dispatch:
         uint32_t a = get_rm(c, &m, OW);
         uint32_t b = op == 0x6B ? (uint32_t)(int32_t)(int8_t)fetch8(c, q) : fetchw(c, q, o32);
         reg_set(c, m.reg, imul2(c, a, b, OW), OW);
-        c->clk += mul_clocks(b, true, OW) + (m.mod != 3 ? 3 : 0);     /* (the immediate the multiplier) */
+        v = mul_clocks(b, true, OW);                /* (the immediate the multiplier) */
+        c->clk += CK(v + (m.mod != 3 ? 3 : 0), v + 4);
         break;
     }
     case 0x6C: case 0x6D: case 0x6E: case 0x6F:     /* INS, OUTS */
@@ -3277,9 +3681,9 @@ dispatch:
         if (cond(c, op & 15)) {
             uint32_t ip = EIP(q) + (uint32_t)(int32_t)d;
             jump(c, q, o32 ? ip : ip & 0xFFFF);
-            c->clk += 7;
+            c->clk += CK(7, 3);
         } else {
-            c->clk += 3;
+            c->clk += CK(3, 1);
         }
         break;
     }
@@ -3301,7 +3705,7 @@ dispatch:
         if (m.reg != 7) {
             set_rm(c, &m, v, w);
         }
-        c->clk += m.mod == 3 ? 2 : m.reg == 7 ? 5 : 7;
+        c->clk += CK(m.mod == 3 ? 2 : m.reg == 7 ? 5 : 7, m.mod == 3 ? 1 : m.reg == 7 ? 2 : 3);
         break;
     }
     case 0x84: case 0x85: {                         /* TEST */
@@ -3311,7 +3715,7 @@ dispatch:
         const int w = (op & 1) ? OW : 0;
         decode(c, q, &m, so, a32);
         alu(c, 4, get_rm(c, &m, w), reg_get(c, m.reg, w), w);
-        c->clk += m.mod == 3 ? 2 : 5;
+        c->clk += CK(m.mod == 3 ? 2 : 5, m.mod == 3 ? 1 : 2);
         break;
     }
     case 0x86: case 0x87: {                         /* XCHG */
@@ -3321,7 +3725,7 @@ dispatch:
         v = get_rm(c, &m, w);
         set_rm(c, &m, reg_get(c, m.reg, w), w);
         reg_set(c, m.reg, v, w);
-        c->clk += m.mod == 3 ? 3 : 5;
+        c->clk += m.mod == 3 ? 3 : 5;      /* (the 486's the same) */
         break;
     }
     case 0x88: case 0x89: {                         /* MOV r/m, r */
@@ -3331,7 +3735,7 @@ dispatch:
         const int w = (op & 1) ? OW : 0;
         decode(c, q, &m, so, a32);
         set_rm(c, &m, reg_get(c, m.reg, w), w);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     }
     case 0x8A: case 0x8B: {                         /* MOV r, r/m */
@@ -3341,7 +3745,7 @@ dispatch:
         const int w = (op & 1) ? OW : 0;
         decode(c, q, &m, so, a32);
         reg_set(c, m.reg, get_rm(c, &m, w), w);
-        c->clk += m.mod == 3 ? 2 : 4;
+        c->clk += CK(m.mod == 3 ? 2 : 4, 1);
         break;
     }
     case 0x8C:                                      /* MOV r/m, sreg */
@@ -3357,7 +3761,7 @@ dispatch:
         } else {
             wr16(c, m.seg, m.off, c->seg[m.reg].sel);
         }
-        c->clk += 2;
+        c->clk += CK(2, 3);
         break;
     case 0x8D:                                      /* LEA */
         if (lock) {
@@ -3368,7 +3772,7 @@ dispatch:
             undefined(c);
         }
         reg_set(c, m.reg, m.off, OW);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0x8E:                                      /* MOV sreg, r/m */
         if (lock) {
@@ -3382,7 +3786,7 @@ dispatch:
         if (m.reg == SS) {
             c->inhibit = true;
         }
-        c->clk += (PE(c) && !VM86(c) ? 18 : 2) + (m.mod != 3);     /* (protected mode: the descriptor) */
+        c->clk += CK((PE(c) && !VM86(c) ? 18 : 2) + (m.mod != 3), 3);     /* (protected mode: the descriptor) */
         break;
     case 0x8F:                                      /* POP r/m */
         if (lock) {
@@ -3400,13 +3804,13 @@ dispatch:
             }
             set_rm(c, &m, v, OW);
         }
-        c->clk += 5;
+        c->clk += CK(5, m.mod == 3 ? 4 : 6);
         break;
     case 0x90:
         if (lock) {
             undefined(c);
         }
-        c->clk += 3;
+        c->clk += CK(3, 1);
         break;
     case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
         if (lock) {
@@ -3437,7 +3841,7 @@ dispatch:
         } else {
             DX = (AX & 0x8000) ? 0xFFFF : 0;
         }
-        c->clk += 2;
+        c->clk += CK(2, 3);
         break;
     case 0x9A: {                                    /* CALL far */
         if (lock) {
@@ -3446,7 +3850,7 @@ dispatch:
         uint32_t ip = fetchw(c, q, o32);
         uint16_t cs = fetch16(c, q);
         far_call(c, q, cs, ip, o32);
-        c->clk += 17;
+        c->clk += CK(17, 18);
         break;
     }
     case 0x9B:                                      /* WAIT */
@@ -3456,7 +3860,10 @@ dispatch:
         if ((c->cr0 & (X86_CR0_MP | X86_CR0_TS)) == (X86_CR0_MP | X86_CR0_TS)) {
             fault(c, 7);
         }
-        c->clk += 6;
+        if (c->i486 && (c->cr0 & X86_CR0_NE) && c->has_fpu && c->fpu.error) {
+            fault(c, 16);
+        }
+        c->clk += CK(6, 1);
         break;
     case 0x9C:                                      /* PUSHF, PUSHFD */
         if (lock) {
@@ -3464,7 +3871,7 @@ dispatch:
         }
         v86_iopl(c);
         push(c, get_eflags(c), o32);
-        c->clk += 4;
+        c->clk += CK(4, PE(c) && !VM86(c) ? 3 : 4);
         break;
     case 0x9D:                                      /* POPF, POPFD */
         if (lock) {
@@ -3473,11 +3880,11 @@ dispatch:
         v86_iopl(c);
         v = pop(c, o32);
         if (PE(c)) {
-            set_pm_flags(c, v, 0x7FD5, c->cpl);
+            set_pm_flags(c, v, o32 ? 0x7FD5 | c->eflags_ext : 0x7FD5, c->cpl);
         } else {
-            set_eflags(c, v, 0x7FD5);
+            set_eflags(c, v, o32 ? 0x7FD5 | c->eflags_ext : 0x7FD5);
         }
-        c->clk += 5;
+        c->clk += CK(5, PE(c) && !VM86(c) ? 6 : 9);
         break;
     case 0x9E:                                      /* SAHF */
         if (lock) {
@@ -3485,14 +3892,14 @@ dispatch:
         }
         materialize(c);
         c->eflags = (c->eflags & ~(uint32_t)(CF | PF | AF | ZF | SF)) | (AH & (CF | PF | AF | ZF | SF));
-        c->clk += 3;
+        c->clk += CK(3, 2);
         break;
     case 0x9F:                                      /* LAHF */
         if (lock) {
             undefined(c);
         }
         AH = (uint8_t)get_eflags(c);
-        c->clk += 2;
+        c->clk += CK(2, 3);
         break;
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {   /* MOV AL/AX, moffs */
         if (lock) {
@@ -3505,7 +3912,7 @@ dispatch:
         } else {
             reg_set(c, 0, rdw(c, ds, off, w), w);
         }
-        c->clk += (op & 2) ? 2 : 4;
+        c->clk += CK((op & 2) ? 2 : 4, 1);
         break;
     }
     case 0xA4: case 0xA5: case 0xA6: case 0xA7:
@@ -3522,7 +3929,7 @@ dispatch:
         }
         const int w = (op & 1) ? OW : 0;
         alu(c, 4, reg_get(c, 0, w), w == 0 ? fetch8(c, q) : fetchw(c, q, o32), w);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     }
     case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
@@ -3530,14 +3937,14 @@ dispatch:
             undefined(c);
         }
         R8(op & 7) = fetch8(c, q);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF:
         if (lock) {
             undefined(c);
         }
         reg_set(c, op & 7, fetchw(c, q, o32), OW);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: {   /* shifts */
         if (lock) {
@@ -3548,7 +3955,9 @@ dispatch:
         unsigned n = op < 0xD0 ? fetch8(c, q) : op < 0xD2 ? 1 : R8(1);
         v = get_rm(c, &m, w);
         set_rm(c, &m, shift(c, m.reg, v, n, w), w);
-        c->clk += m.reg == 2 || m.reg == 3 ? (m.mod == 3 ? 9 : 10) : (m.mod == 3 ? 3 : 7);  /* (RCL, RCR) */
+        c->clk += CK(m.reg == 2 || m.reg == 3 ? (m.mod == 3 ? 9 : 10) : (m.mod == 3 ? 3 : 7),  /* (RCL, RCR) */
+                     m.reg == 2 || m.reg == 3 ? (op == 0xD0 || op == 0xD1 ? (m.mod == 3 ? 3 : 4) : (m.mod == 3 ? 9 : 10)) :
+                     m.mod == 3 ? (op < 0xD0 ? 2 : 3) : 4);
         break;
     }
     case 0xC2: case 0xC3: {                         /* RET near */
@@ -3563,7 +3972,7 @@ dispatch:
         }
         jump(c, q, ip);
         sp_set(c, (sp + (o32 ? 4 : 2) + n) & sp_mask(c));
-        c->clk += 10;
+        c->clk += CK(10, 5);
         break;
     }
     case 0xC4: case 0xC5: {                         /* LES, LDS */
@@ -3578,7 +3987,7 @@ dispatch:
         uint16_t sel = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
         load_seg(c, op == 0xC4 ? ES : DS, sel);
         reg_set(c, m.reg, v, OW);
-        c->clk += PE(c) && !VM86(c) ? 22 : 7;
+        c->clk += CK(PE(c) && !VM86(c) ? 22 : 7, 6);
         break;
     }
     case 0xC6: case 0xC7: {                         /* MOV r/m, imm */
@@ -3592,7 +4001,7 @@ dispatch:
             undefined(c);
         }
         set_rm(c, &m, v, w);
-        c->clk += 2;
+        c->clk += CK(2, 1);
         break;
     }
     case 0xC8: {                                    /* ENTER */
@@ -3619,7 +4028,8 @@ dispatch:
         /* (the last write's faults first: nothing changed before them) */
         reg_set(c, 5, frame, OW);
         sp_set(c, sp);
-        c->clk += level == 0 ? 10 : level == 1 ? 12 : 15 + 4 * (level - 1);
+        c->clk += CK(level == 0 ? 10 : level == 1 ? 12 : 15 + 4 * (level - 1),
+                     level == 0 ? 14 : level == 1 ? 17 : 17 + 3 * level);
         break;
     }
     case 0xC9: {                                    /* LEAVE */
@@ -3630,7 +4040,7 @@ dispatch:
         v = rdw(c, SS, sp, OW);
         sp_set(c, (sp + (o32 ? 4 : 2)) & sp_mask(c));
         reg_set(c, 5, v, OW);
-        c->clk += 4;
+        c->clk += CK(4, 5);
         break;
     }
     case 0xCA: case 0xCB: {                         /* RET far */
@@ -3641,7 +4051,7 @@ dispatch:
         if (PE(c) && !VM86(c)) {
             sync(c, q);
             pm_return(c, n, false, o32);
-            c->clk += 18;
+            c->clk += CK(18, 13);
             break;
         }
         uint32_t sp = sp_get(c), sz = o32 ? 4 : 2;
@@ -3649,7 +4059,7 @@ dispatch:
         uint16_t cs = (uint16_t)rdw(c, SS, (sp + sz) & sp_mask(c), OW);     /* (a doubleword's slot) */
         far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
         sp_set(c, (sp + 2 * sz + n) & sp_mask(c));
-        c->clk += 18;
+        c->clk += CK(18, n ? 14 : 13);
         break;
     }
     case 0xCC:
@@ -3657,7 +4067,7 @@ dispatch:
             undefined(c);
         }
         sync(c, q);
-        v = int_clk(c, 33);
+        v = int_clk(c, CK(33, 26));
         soft_interrupt(c, 3);
         c->clk += v;
         break;
@@ -3668,7 +4078,7 @@ dispatch:
         uint8_t n = fetch8(c, q);
         v86_iopl(c);
         sync(c, q);
-        v = int_clk(c, 37);
+        v = int_clk(c, CK(37, 30));
         soft_interrupt(c, n);
         c->clk += v;
         break;
@@ -3679,7 +4089,7 @@ dispatch:
         }
         if (get_of(c)) {
             sync(c, q);
-            v = int_clk(c, 35);
+            v = int_clk(c, CK(35, 28));
             soft_interrupt(c, 4);
             c->clk += v;
         } else {
@@ -3694,7 +4104,7 @@ dispatch:
         if (PE(c) && !VM86(c)) {
             sync(c, q);
             pm_return(c, 0, true, o32);
-            c->clk += 22;
+            c->clk += CK(22, 15);
             break;
         }
         uint32_t sp = sp_get(c), sz = o32 ? 4 : 2;
@@ -3707,11 +4117,11 @@ dispatch:
         far_jump(c, q, cs, ip, o32);
         sp_set(c, (sp + 3 * sz) & sp_mask(c));
         if (VM86(c)) {
-            set_pm_flags(c, f, o32 ? 0x7FD5 | X86_RF : 0x7FD5, 3);
+            set_pm_flags(c, f, o32 ? 0x7FD5 | X86_RF | c->eflags_ext : 0x7FD5, 3);
         } else {
-            set_eflags(c, f, o32 ? 0x7FD5 | X86_RF : 0x7FD5);
+            set_eflags(c, f, o32 ? 0x7FD5 | X86_RF | c->eflags_ext : 0x7FD5);
         }
-        c->clk += 22;
+        c->clk += CK(22, 15);
         break;
     }
     case 0xD4: {                                    /* AAM */
@@ -3730,7 +4140,7 @@ dispatch:
         AH = (uint8_t)(al / n);
         AL = (uint8_t)(al % n);
         set_szp(c, AL, 0, 0, CF | AF | OF);
-        c->clk += 17;
+        c->clk += CK(17, 15);
         break;
     }
     case 0xD5: {                                    /* AAD */
@@ -3742,7 +4152,7 @@ dispatch:
         alu(c, 0, AL, (uint8_t)(AH * n), 0);        /* (the flags of the addition) */
         AL = r;
         AH = 0;
-        c->clk += 19;
+        c->clk += CK(19, 14);
         break;
     }
     case 0xD6:                                      /* SALC */
@@ -3757,7 +4167,7 @@ dispatch:
             undefined(c);
         }
         AL = rd8(c, ds, a32 ? EBX + AL : (uint16_t)(R16(3) + AL));
-        c->clk += 5;
+        c->clk += CK(5, 4);
         break;
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
         if (lock) {
@@ -3782,9 +4192,9 @@ dispatch:
         if (n != 0 && z) {
             uint32_t ip = EIP(q) + (uint32_t)(int32_t)d;
             jump(c, q, o32 ? ip : ip & 0xFFFF);
-            c->clk += 11;
+            c->clk += CK(11, op == 0xE2 ? 7 : 9);
         } else {
-            c->clk += 4;
+            c->clk += CK(4, 6);
         }
         break;
     }
@@ -3796,7 +4206,7 @@ dispatch:
         if ((a32 ? ECX : CX) == 0) {
             uint32_t ip = EIP(q) + (uint32_t)(int32_t)d;
             jump(c, q, o32 ? ip : ip & 0xFFFF);
-            c->clk += 9;
+            c->clk += CK(9, 8);
         } else {
             c->clk += 5;
         }
@@ -3810,7 +4220,7 @@ dispatch:
         IO_CHECK(c, port, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         reg_set(c, 0, in_w(c, port, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += io_clk(c, 12, 6, 26);
+        c->clk += c->i486 ? io_clk(c, 14, 9, 29) : io_clk(c, 12, 6, 26);
         break;
     }
     case 0xE6: case 0xE7: {                         /* OUT imm */
@@ -3821,7 +4231,7 @@ dispatch:
         IO_CHECK(c, port, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         out_w(c, port, reg_get(c, 0, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += io_clk(c, 10, 4, 24);
+        c->clk += c->i486 ? io_clk(c, 16, 11, 31) : io_clk(c, 10, 4, 24);
         break;
     }
     case 0xE8: {                                    /* CALL near */
@@ -3840,7 +4250,7 @@ dispatch:
         }
         push(c, ret, o32);
         jump(c, q, ip);
-        c->clk += 7;
+        c->clk += CK(7, 3);
         break;
     }
     case 0xE9: {                                    /* JMP near */
@@ -3850,7 +4260,7 @@ dispatch:
         uint32_t d = fetchw(c, q, o32);
         uint32_t ip = EIP(q) + d;
         jump(c, q, o32 ? ip : ip & 0xFFFF);
-        c->clk += 7;
+        c->clk += CK(7, 3);
         break;
     }
     case 0xEA: {                                    /* JMP far */
@@ -3860,7 +4270,7 @@ dispatch:
         uint32_t ip = fetchw(c, q, o32);
         uint16_t cs = fetch16(c, q);
         far_jump(c, q, cs, ip, o32);
-        c->clk += 12;
+        c->clk += CK(12, 17);
         break;
     }
     case 0xEB: {
@@ -3870,7 +4280,7 @@ dispatch:
         int8_t d = (int8_t)fetch8(c, q);
         uint32_t ip = EIP(q) + (uint32_t)(int32_t)d;
         jump(c, q, o32 ? ip : ip & 0xFFFF);
-        c->clk += 7;
+        c->clk += CK(7, 3);
         break;
     }
     case 0xEC: case 0xED:                           /* IN DX */
@@ -3880,7 +4290,7 @@ dispatch:
         IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         reg_set(c, 0, in_w(c, DX, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += io_clk(c, 13, 7, 27);
+        c->clk += c->i486 ? io_clk(c, 14, 8, 28) : io_clk(c, 13, 7, 27);
         break;
     case 0xEE: case 0xEF:                           /* OUT DX */
         if (lock) {
@@ -3889,7 +4299,7 @@ dispatch:
         IO_CHECK(c, DX, (op & 1) ? (o32 ? 4 : 2) : 1);
         sync(c, q);
         out_w(c, DX, reg_get(c, 0, (op & 1) ? OW : 0), (op & 1) ? OW : 0);
-        c->clk += io_clk(c, 11, 5, 25);
+        c->clk += c->i486 ? io_clk(c, 16, 10, 30) : io_clk(c, 11, 5, 25);
         break;
     case 0xF1:                                      /* ICEBP: interrupt 1 */
         if (lock) {
@@ -3904,7 +4314,7 @@ dispatch:
         }
         cpl0(c);
         c->halted = true;
-        c->clk += 5;
+        c->clk += CK(5, 4);
         break;
     case 0xF5:
         if (lock) {
@@ -3923,18 +4333,18 @@ dispatch:
             }
             v = get_rm(c, &m, w);
             alu(c, 4, v, w == 0 ? fetch8(c, q) : fetchw(c, q, o32), w);
-            c->clk += m.mod == 3 ? 2 : 5;
+            c->clk += CK(m.mod == 3 ? 2 : 5, m.mod == 3 ? 1 : 2);
             break;
         case 2:                                     /* NOT */
             lock_check(c, lock, &m);
             set_rm(c, &m, ~get_rm(c, &m, w) & wmask[w], w);
-            c->clk += m.mod == 3 ? 2 : 6;
+            c->clk += CK(m.mod == 3 ? 2 : 6, m.mod == 3 ? 1 : 3);
             break;
         case 3:                                     /* NEG */
             lock_check(c, lock, &m);
             v = get_rm(c, &m, w);
             set_rm(c, &m, alu(c, 5, 0, v, w), w);
-            c->clk += m.mod == 3 ? 2 : 6;
+            c->clk += CK(m.mod == 3 ? 2 : 6, m.mod == 3 ? 1 : 3);
             break;
         default:                                    /* MUL IMUL DIV IDIV */
             if (lock) {
@@ -3942,7 +4352,7 @@ dispatch:
             }
             v = get_rm(c, &m, w);
             muldiv(c, m.reg, v, w);
-            c->clk += muldiv_clocks(m.reg, v, w) + (m.mod != 3 ? 3 : 0);
+            c->clk += c->i486 ? muldiv486_clocks(m.reg, v, w) : muldiv_clocks(m.reg, v, w) + (m.mod != 3 ? 3 : 0);
             break;
         }
         break;
@@ -3955,7 +4365,7 @@ dispatch:
         }
         iopl_check(c);
         c->eflags &= ~(uint32_t)IF;
-        c->clk += 3;
+        c->clk += CK(3, 5);
         break;
     case 0xFB:
         if (lock) {
@@ -3966,7 +4376,7 @@ dispatch:
             c->inhibit = true;
         }
         c->eflags |= IF;
-        c->clk += 3;
+        c->clk += CK(3, 5);
         break;
     case 0xFC: if (lock) undefined(c); c->eflags &= ~(uint32_t)DF; c->clk += 2; break;
     case 0xFD: if (lock) undefined(c); c->eflags |= DF; c->clk += 2; break;
@@ -3990,7 +4400,7 @@ dispatch:
         lock_check(c, lock, &m);
         v = get_rm(c, &m, 0);
         set_rm(c, &m, m.reg == 0 ? inc(c, v, 0) : dec(c, v, 0), 0);
-        c->clk += m.mod == 3 ? 2 : 6;
+        c->clk += CK(m.mod == 3 ? 2 : 6, m.mod == 3 ? 1 : 3);
         break;
     case 0xFF:                                      /* group 5 */
         decode(c, q, &m, so, a32);
@@ -3999,7 +4409,7 @@ dispatch:
             lock_check(c, lock, &m);
             v = get_rm(c, &m, OW);
             set_rm(c, &m, m.reg == 0 ? inc(c, v, OW) : dec(c, v, OW), OW);
-            c->clk += m.mod == 3 ? 2 : 6;
+            c->clk += CK(m.mod == 3 ? 2 : 6, m.mod == 3 ? 1 : 3);
             break;
         case 2: {                                   /* CALL near r/m */
             if (lock) {
@@ -4013,7 +4423,7 @@ dispatch:
             }
             push(c, ret, o32);
             jump(c, q, ip);
-            c->clk += m.mod == 3 ? 7 : 10;
+            c->clk += CK(m.mod == 3 ? 7 : 10, 5);
             break;
         }
         case 3: {                                   /* CALL far m */
@@ -4023,7 +4433,7 @@ dispatch:
             uint32_t ip = rdw(c, m.seg, m.off, OW);
             uint16_t cs = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
             far_call(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
-            c->clk += 22;
+            c->clk += CK(22, 17);
             break;
         }
         case 4:                                     /* JMP near r/m */
@@ -4031,7 +4441,7 @@ dispatch:
                 undefined(c);
             }
             jump(c, q, get_rm(c, &m, OW));
-            c->clk += m.mod == 3 ? 7 : 10;
+            c->clk += CK(m.mod == 3 ? 7 : 10, 5);
             break;
         case 5: {                                   /* JMP far m */
             if (lock || m.mod == 3) {
@@ -4040,7 +4450,7 @@ dispatch:
             uint32_t ip = rdw(c, m.seg, m.off, OW);
             uint16_t cs = rd16(c, m.seg, a32 ? m.off + (o32 ? 4 : 2) : (m.off + (o32 ? 4 : 2)) & 0xFFFF);
             far_jump(c, q, cs, o32 ? ip : ip & 0xFFFF, o32);
-            c->clk += 17;
+            c->clk += CK(17, 13);
             break;
         }
         case 6:                                     /* PUSH r/m */
@@ -4048,7 +4458,7 @@ dispatch:
                 undefined(c);
             }
             push(c, get_rm(c, &m, OW), o32);
-            c->clk += 5;
+            c->clk += CK(5, 4);
             break;
         default:
             undefined(c);
@@ -4068,8 +4478,11 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
     uint32_t v;
     const int OW = o32 ? 2 : 1;
     uint8_t op = fetch8(c, q);
-    /* LOCK: only BTS, BTR, BTC (and group 8's) with memory */
-    if (lock && !(op == 0xAB || op == 0xB3 || op == 0xBB || op == 0xBA)) {
+    /* LOCK: only BTS, BTR, BTC (and group 8's), the 486's CMPXCHG and XADD,
+     * with memory
+     */
+    if (lock && !(op == 0xAB || op == 0xB3 || op == 0xBB || op == 0xBA ||
+                  (c->i486 && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1)))) {
         undefined(c);
     }
     switch (op) {
@@ -4102,7 +4515,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         default:
             undefined(c);
         }
-        c->clk += 20;
+        c->clk += CK(20, m.reg < 2 ? 3 : m.reg == 3 ? 20 : 11);
         break;
     case 0x01:                                      /* group 7 */
         decode(c, q, &m, so, a32);
@@ -4116,7 +4529,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             wr16(c, m.seg, m.off, limit);
             /* 16-bit operands: the base's top byte stored as 0 (the 386) */
             wr32(c, m.seg, a32 ? m.off + 2 : (m.off + 2) & 0xFFFF, o32 ? base : base & 0xFFFFFF);
-            c->clk += 9;
+            c->clk += CK(9, 10);
             break;
         }
         case 2: case 3: {                           /* LGDT, LIDT */
@@ -4145,15 +4558,23 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             } else {
                 wr16(c, m.seg, m.off, (uint16_t)c->cr0);
             }
-            c->clk += 2;
+            c->clk += CK(2, m.mod == 3 ? 2 : 3);
             break;
         case 6: {                                   /* LMSW: PE can't be cleared by it */
             cpl0(c);
             uint16_t w = (uint16_t)get_rm(c, &m, 1);
             set_cr0(c, (c->cr0 & ~0xEu) | (w & 0xF) | (c->cr0 & X86_CR0_PE));
-            c->clk += 10;
+            c->clk += CK(10, 13);
             break;
         }
+        case 7:                                     /* INVLPG (the 486) */
+            if (!c->i486 || m.mod == 3) {
+                undefined(c);
+            }
+            cpl0(c);
+            invlpg(c, c->seg[m.seg].base + m.off);
+            c->clk += 12;
+            break;
         default:
             undefined(c);
         }
@@ -4169,13 +4590,74 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             reg_set(c, m.reg, op == 0x02 ? (d.hi & 0x00FFFF00) : d_limit(&d), OW);
         }
         set_flag(c, ZF, ok);
-        c->clk += 20;
+        c->clk += CK(20, op == 0x02 ? 11 : 10);
         break;
     }
+    case 0x08: case 0x09:                           /* INVD, WBINVD (the 486) */
+        if (!c->i486) {
+            undefined(c);
+        }
+        cpl0(c);
+        cache_clear(c);             /* (written through: nothing to write back) */
+        c->clk += op == 0x08 ? 4 : 5;
+        break;
+    case 0xA2:                                      /* CPUID (the DX2) */
+        if (c->model != X86_80486DX2) {
+            undefined(c);
+        }
+        cpuid(c);
+        c->clk += 14;
+        break;
+    case 0xB0: case 0xB1: {                         /* CMPXCHG (the 486) */
+        if (!c->i486) {
+            undefined(c);
+        }
+        decode(c, q, &m, so, a32);
+        lock_check(c, lock, &m);
+        const int w = (op & 1) ? OW : 0;
+        const uint32_t d = get_rm(c, &m, w), a = reg_get(c, 0, w);
+        alu(c, 7, a, d, w);         /* (CMP's flags: the accumulator less the destination) */
+        if (((a ^ d) & wmask[w]) == 0) {
+            set_rm(c, &m, reg_get(c, m.reg, w), w);
+            c->clk += m.mod == 3 ? 6 : 7;
+        } else {
+            if (m.mod != 3) {
+                set_rm(c, &m, d, w);    /* (the 486 writes the destination back unchanged) */
+            }
+            reg_set(c, 0, d, w);
+            c->clk += m.mod == 3 ? 6 : 10;
+        }
+        break;
+    }
+    case 0xC0: case 0xC1: {                         /* XADD (the 486) */
+        if (!c->i486) {
+            undefined(c);
+        }
+        decode(c, q, &m, so, a32);
+        lock_check(c, lock, &m);
+        const int w = (op & 1) ? OW : 0;
+        const uint32_t d = get_rm(c, &m, w);
+        const uint32_t sum = alu(c, 0, d, reg_get(c, m.reg, w), w);
+        reg_set(c, m.reg, d, w);
+        set_rm(c, &m, sum, w);      /* (the destination last: XADD r, r leaves the sum) */
+        c->clk += m.mod == 3 ? 3 : 4;
+        break;
+    }
+    case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF:
+        if (!c->i486) {                             /* BSWAP (the 486) */
+            undefined(c);
+        }
+        if (o32) {
+            R32(op & 7) = __builtin_bswap32(R32(op & 7));
+        } else {
+            R16(op & 7) = 0;        /* (undefined: the word cleared, as Bochs has it) */
+        }
+        c->clk += 1;
+        break;
     case 0x06:                                      /* CLTS */
         cpl0(c);
         c->cr0 &= ~(uint32_t)X86_CR0_TS;
-        c->clk += 5;
+        c->clk += CK(5, 7);
         break;
     case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x26: {   /* MOV CRn/DRn/TRn */
         uint8_t b = fetch8(c, q);
@@ -4211,19 +4693,21 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             c->dr[reg] = R32(rm);
             break;
         case 0x24:
-            if (reg < 6) {
+            if (reg < (c->i486 ? 3 : 6)) {
                 undefined(c);
             }
-            R32(rm) = c->tr67[reg - 6];
+            R32(rm) = reg >= 6 ? c->tr67[reg - 6] : 0;  /* (the 486's cache test registers: 0) */
             break;
         default:
-            if (reg < 6) {
+            if (reg < (c->i486 ? 3 : 6)) {
                 undefined(c);
             }
-            c->tr67[reg - 6] = R32(rm);
+            if (reg >= 6) {
+                c->tr67[reg - 6] = R32(rm);
+            }
             break;
         }
-        c->clk += 6;
+        c->clk += CK(6, op == 0x22 ? (reg == 0 ? 17 : 4) : op == 0x23 ? 10 : op == 0x21 ? 9 : 4);
         break;
     }
     case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
@@ -4232,9 +4716,9 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         if (cond(c, op & 15)) {
             uint32_t ip = EIP(q) + d;
             jump(c, q, o32 ? ip : ip & 0xFFFF);
-            c->clk += 7;
+            c->clk += CK(7, 3);
         } else {
-            c->clk += 3;
+            c->clk += CK(3, 1);
         }
         break;
     }
@@ -4242,18 +4726,18 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
     case 0x98: case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F:
         decode(c, q, &m, so, a32);
         set_rm(c, &m, cond(c, op & 15) ? 1 : 0, 0);
-        c->clk += m.mod == 3 ? 4 : 5;
+        c->clk += CK(m.mod == 3 ? 4 : 5, m.mod == 3 ? 4 : 3);
         break;
     case 0xA0: case 0xA8:                           /* PUSH FS, GS */
         push_sreg(c, c->seg[op == 0xA0 ? FS : GS].sel, o32);
-        c->clk += 2;
+        c->clk += CK(2, 3);
         break;
     case 0xA1: case 0xA9: {                         /* POP FS, GS */
         uint32_t sp = sp_get(c);
         uint16_t sel = rd16(c, SS, sp);
         load_seg(c, op == 0xA1 ? FS : GS, sel);
         sp_set(c, (sp + (o32 ? 4 : 2)) & sp_mask(c));
-        c->clk += PE(c) && !VM86(c) ? 21 : 7;
+        c->clk += CK(PE(c) && !VM86(c) ? 21 : 7, 3);
         break;
     }
     case 0xA3: case 0xAB: case 0xB3: case 0xBB:    /* BT BTS BTR BTC r/m, r */
@@ -4262,7 +4746,8 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             lock_check(c, lock, &m);
         }
         bit_op(c, &m, op == 0xA3 ? 4 : op == 0xAB ? 5 : op == 0xB3 ? 6 : 7, R32(m.reg), false, OW, a32);
-        c->clk += op == 0xA3 ? (m.mod == 3 ? 3 : 12) : (m.mod == 3 ? 6 : 13);
+        c->clk += CK(op == 0xA3 ? (m.mod == 3 ? 3 : 12) : (m.mod == 3 ? 6 : 13),
+                     op == 0xA3 ? (m.mod == 3 ? 3 : 8) : (m.mod == 3 ? 6 : 13));
         break;
     case 0xBA:                                      /* group 8: BT* r/m, imm8 */
         decode(c, q, &m, so, a32);
@@ -4274,21 +4759,21 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         }
         v = fetch8(c, q);
         bit_op(c, &m, m.reg, v, true, OW, a32);
-        c->clk += m.reg == 4 ? (m.mod == 3 ? 3 : 6) : (m.mod == 3 ? 6 : 8);
+        c->clk += CK(m.reg == 4 ? (m.mod == 3 ? 3 : 6) : (m.mod == 3 ? 6 : 8), m.reg == 4 ? 3 : m.mod == 3 ? 6 : 8);
         break;
     case 0xA4: case 0xA5: case 0xAC: case 0xAD: {   /* SHLD, SHRD */
         decode(c, q, &m, so, a32);
         unsigned n = (op & 1) ? R8(1) : fetch8(c, q);
         v = get_rm(c, &m, OW);
         set_rm(c, &m, shiftd(c, op < 0xA8, v, R32(m.reg), n, OW), OW);
-        c->clk += m.mod == 3 ? 3 : 7;
+        c->clk += CK(m.mod == 3 ? 3 : 7, (op & 1) ? (m.mod == 3 ? 3 : 4) : (m.mod == 3 ? 2 : 3));
         break;
     }
     case 0xAF:                                      /* IMUL r, r/m */
         decode(c, q, &m, so, a32);
         v = get_rm(c, &m, OW);
         reg_set(c, m.reg, imul2(c, reg_get(c, m.reg, OW), v, OW), OW);
-        c->clk += mul_clocks(v, true, OW) + (m.mod != 3 ? 3 : 0);
+        c->clk += mul_clocks(v, true, OW) + CK(m.mod != 3 ? 3 : 0, 4);
         break;
     case 0xB2: case 0xB4: case 0xB5: {              /* LSS, LFS, LGS */
         decode(c, q, &m, so, a32);
@@ -4302,7 +4787,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
         if (op == 0xB2) {
             c->inhibit = true;
         }
-        c->clk += PE(c) && !VM86(c) ? 22 : 7;
+        c->clk += CK(PE(c) && !VM86(c) ? 22 : 7, 6);
         break;
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {   /* MOVZX, MOVSX */
@@ -4313,7 +4798,7 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             v = sw ? (uint32_t)(int32_t)(int16_t)v : (uint32_t)(int32_t)(int8_t)v;
         }
         reg_set(c, m.reg, v, OW);
-        c->clk += m.mod == 3 ? 3 : 6;
+        c->clk += CK(m.mod == 3 ? 3 : 6, 3);
         break;
     }
     case 0xBC: case 0xBD: {                         /* BSF, BSR */
@@ -4326,9 +4811,16 @@ static NOINLINE void op_0f(x86_t *c, code_t *q, int so, bool o32, bool a32, bool
             c->eflags &= ~(uint32_t)ZF;
             reg_set(c, m.reg, op == 0xBC ? (uint32_t)__builtin_ctz(v) : 31u - (uint32_t)__builtin_clz(v), OW);
         }
-        /* 10 + 3n: n the bits scanned (from bit 0, from the top) */
-        c->clk += 10 + 3 * (v == 0 ? (o32 ? 32 : 16) :
-                            op == 0xBC ? __builtin_ctz(v) : (o32 ? 31 : 15) - (31 - __builtin_clz(v)));
+        /* 10 + 3n: n the bits scanned (from bit 0, from the top); the
+         * 486's BSF 6 + n, BSR 6 + 3n, 6 for none
+         */
+        if (c->i486) {
+            c->clk += v == 0 ? 6 : op == 0xBC ? 6 + __builtin_ctz(v) :
+                      6 + 3 * ((o32 ? 31 : 15) - (31 - __builtin_clz(v)));
+        } else {
+            c->clk += 10 + 3 * (v == 0 ? (o32 ? 32 : 16) :
+                                op == 0xBC ? __builtin_ctz(v) : (o32 ? 31 : 15) - (31 - __builtin_clz(v)));
+        }
         break;
     }
     default:
@@ -4378,7 +4870,11 @@ static INLINE void execute(x86_t *c, code_t *q)
     if (LIKELY(!c->ip_set)) {
         c->eip = EIP(q);
     }
-    queue_time(c, ip, t0);
+    if (c->i486) {
+        code_time(c, ip, c->ip_set || c->flush ? ip : c->eip - 1);
+    } else {
+        queue_time(c, ip, t0);
+    }
 }
 
 /* ---- Running ---- */
@@ -4391,12 +4887,12 @@ static void take_interrupt(x86_t *c)
     c->esp0 = ESP;
     c->ext = true;
     if (c->nmi) {
-        uint32_t t = int_clk(c, 50);
+        uint32_t t = int_clk(c, CK(50, 30));
         c->nmi = false;
         interrupt(c, 2);
         c->clk += t;
     } else {
-        uint32_t t = int_clk(c, 61);    /* (with the acknowledge) */
+        uint32_t t = int_clk(c, CK(61, 36));    /* (with the acknowledge) */
         uint8_t vector = c->bus.inta(c->bus.ctx);
         interrupt(c, vector);
         c->clk += t;
@@ -4433,7 +4929,7 @@ static void deliver_fault(x86_t *c)
     }
     c->faulting++;
     c->ext = true;
-    uint32_t t = int_clk(c, 37);    /* (as INT n: the instruction's own are lost) */
+    uint32_t t = int_clk(c, CK(37, 30));    /* (as INT n: the instruction's own are lost) */
     c->bank = 0;                    /* (the queue empty at the handler) */
     if (PE(c)) {
         pm_interrupt(c, (uint8_t)vector, false, has_error, error);
@@ -4491,7 +4987,7 @@ static INLINE void run_body(x86_t *c)
             c->eip0 = c->eip;
             c->esp0 = ESP;
             interrupt(c, 1);
-            c->clk += 50;
+            c->clk += CK(50, 30);
             n++;
         }
         if (UNLIKELY(c->resync)) {
@@ -4521,6 +5017,9 @@ int32_t x386_run(x86_t *c, int32_t clocks)
     run_386(c);
     c->in_run = false;
     int32_t ran = c->clk;
+    if (c->i486) {
+        bus_rebase(c, ran);
+    }
     c->cycles += (uint64_t)ran;
     c->clk = c->budget = 0;
     return ran;
@@ -4544,6 +5043,9 @@ int32_t x386_step(x86_t *c)
         step_one(c);
     }
     int32_t t = c->clk;
+    if (c->i486) {
+        bus_rebase(c, t);
+    }
     c->single = false;
     c->in_run = false;
     c->clk = 0;
@@ -4558,6 +5060,11 @@ void x386_init(x86_t *c)
 {
     if (!c->tlb) {
         c->tlb = calloc(TLB_N, sizeof(tlb_t));
+    }
+    c->i486 = X86_IS486(c->model);
+    c->eflags_ext = !c->i486 ? 0 : c->model == X86_80486DX2 ? X86_AC | X86_ID : X86_AC;
+    if (c->i486 && !c->cache) {
+        c->cache = calloc(1, sizeof(cache_t));
     }
 }
 
@@ -4592,38 +5099,65 @@ void x386_write16(x86_t *c, uint32_t addr, uint16_t v)
     SV_END;
 }
 
-/* Without side effects: no fault, no A or D bits (0xFF where nothing is) */
-uint8_t x386_peek8(const x86_t *c, uint32_t addr)
+/* A linear address's physical one without side effects (no fault, no A
+ * or D bits): false where no page is
+ */
+static bool quiet_xlate(const x86_t *c, uint32_t addr, uint32_t *pa)
 {
     if (c->cr0 & X86_CR0_PG) {
         uint32_t pde_at = ((c->cr3 & ~0xFFFu) + ((addr >> 22) << 2)) & c->addr_mask;
         uintptr_t e = page_entry(c, pde_at);
         if (e & X86_NO_READ) {
-            return 0xFF;
+            return false;
         }
         const uint8_t *p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (pde_at & 0xFFF);
         uint32_t pde = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
         if (!(pde & PTE_P)) {
-            return 0xFF;
+            return false;
         }
         uint32_t pte_at = ((pde & ~0xFFFu) + (((addr >> 12) & 0x3FF) << 2)) & c->addr_mask;
         e = page_entry(c, pte_at);
         if (e & X86_NO_READ) {
-            return 0xFF;
+            return false;
         }
         p = (const uint8_t *)(e & ~(uintptr_t)0xFFF) + (pte_at & 0xFFF);
         uint32_t pte = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
         if (!(pte & PTE_P)) {
-            return 0xFF;
+            return false;
         }
         addr = (pte & ~0xFFFu) | (addr & 0xFFF);
     }
-    addr &= c->addr_mask;
-    uintptr_t e = page_entry(c, addr);
+    *pa = addr & c->addr_mask;
+    return true;
+}
+
+/* Without side effects: no fault, no A or D bits (0xFF where nothing is) */
+uint8_t x386_peek8(const x86_t *c, uint32_t addr)
+{
+    uint32_t pa;
+    if (!quiet_xlate(c, addr, &pa)) {
+        return 0xFF;
+    }
+    uintptr_t e = page_entry(c, pa);
     if (e & X86_NO_READ) {
         return 0xFF;
     }
-    return ((const uint8_t *)(e & ~(uintptr_t)0xFFF))[addr & 0xFFF];
+    return ((const uint8_t *)(e & ~(uintptr_t)0xFFF))[pa & 0xFFF];
+}
+
+/* The same for a write, into memory alone (not ROM, not the bus's) */
+bool x386_poke8(x86_t *c, uint32_t addr, uint8_t v)
+{
+    uint32_t pa;
+    if (!quiet_xlate(c, addr, &pa)) {
+        return false;
+    }
+    uintptr_t e = page_entry(c, pa);
+    if (e & X86_NO_WRITE) {
+        return false;
+    }
+    ((uint8_t *)(e & ~(uintptr_t)0xFFF))[pa & 0xFFF] = v;
+    return true;
 }
 
 void x386_reset(x86_t *c)
@@ -4643,13 +5177,27 @@ void x386_reset(x86_t *c)
     c->eip = 0xFFF0;
     c->eflags = 0x0002;
     c->lf_op = 0;
-    c->cr0 = 0x7FFFFFE0 | (c->has_fpu ? X86_CR0_ET : 0);    /* ET: the 387 found on ERROR# */
+    c->ac_armed = false;
+    if (c->i486) {
+        c->cr0 = X86_CR0_CD | X86_CR0_NW | X86_CR0_ET;     /* (the cache off: the BIOS turns it on) */
+    } else {
+        c->cr0 = 0x7FFFFFE0 | (c->has_fpu ? X86_CR0_ET : 0);    /* ET: the 387 found on ERROR# */
+    }
     c->cr2 = c->cr3 = 0;
     memset(c->dr, 0, sizeof(c->dr));
     c->dr[6] = 0xFFFF0FF0;
     c->dr[7] = 0x400;
-    /* DX after reset: the component and revision (a 386DX D1: 0308; SX 2308) */
-    EDX = c->model == X86_80386SX ? 0x2308 : 0x0308;
+    /* DX after reset: the component and revision (a 386DX D1: 0308; SX
+     * 2308; the 486s family 4: the DX model 0, the SX 2, the DX2 3)
+     */
+    static const uint16_t signature[3] = { 0x0402, 0x0422, 0x0435 };
+    EDX = c->i486 ? signature[c->model - X86_80486] : c->model == X86_80386SX ? 0x2308 : 0x0308;
+    if (c->i486) {
+        cache_clear(c);
+        c->bus_free = 0;
+        memset(c->wb, 0, sizeof(c->wb));
+        c->wb_i = 0;
+    }
 }
 
 void x386_load_seg(x86_t *c, int s, uint16_t sel)
