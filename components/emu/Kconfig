@@ -1,6 +1,12 @@
+# Fixed hardware identity for the Waveshare branch.
+config EMU_BOARD_WAVESHARE
+    bool
+    default y
+
 menu "Emulator board"
 
     config EMU_WIFI
+        depends on n
         bool "WiFi"
         default y
         help
@@ -21,8 +27,7 @@ menu "Emulator board"
             Local time rules, e.g. "CET-1CEST,M3.5.0,M10.5.0/3" for Central
             Europe or "GMT0BST,M3.5.0/1,M10.5.0" for the UK. The machines'
             clocks and the setup screen's time follow them, WiFi or not: set
-            as the board starts (the clock itself is UTC, from the Tab5's
-            clock chip or the internet).
+            as the board starts.
 
     config EMU_WEB
         bool "Web page for disk images"
@@ -61,6 +66,7 @@ menu "Emulator board"
         default 5
 
     config EMU_BLE_HID
+        depends on n
         bool "BLE keyboard and mouse"
         default y
         depends on BT_NIMBLE_ENABLED
@@ -71,14 +77,6 @@ menu "Emulator board"
         help
             Connect a Bluetooth LE keyboard and mouse as the machine's.
             New devices pair when put into pairing mode.
-
-    config EMU_USB_HID
-        bool "USB keyboard and mouse (Tab5)"
-        default y
-        depends on IDF_TARGET_ESP32P4
-        help
-            Keyboards and mice on the Tab5's USB-A port (boot protocol), as
-            the machine's, besides Bluetooth ones.
 
     config EMU_MOUSE_DIVIDER
         int "Mouse speed divider"
@@ -91,16 +89,10 @@ menu "Emulator board"
 
     config EMU_SPEAKER
         bool "Sound on the board speaker"
-        default y if IDF_TARGET_ESP32P4
-        default n
+        default y
         help
-            Play the machine's sound through the board's speaker.
-            MaTouch: the onboard MAX98357A amplifier. Its I2S pins are
-            shared with the native USB port (GPIO19/20), so that port stops
-            working once the machine starts: the console (logs,
-            tools/emu_console.py) moves to the USB-to-UART port at 921600
-            baud, and flashing goes through that port too.
-            Tab5: the ES8388 codec and its amplifier; the USB port stays.
+            Play the machine's sound through the Waveshare
+            board's ES8311 audio codec.
 
     config EMU_SPEAKER_VOLUME
         int "Speaker volume (%)"
@@ -112,25 +104,5 @@ menu "Emulator board"
             setup screen (its Sound row's slider and mute button, saved in
             NVS for every project on the board). The slider scales by its
             square: 60% shows as 77 there.
-
-endmenu
-
-# Named in the dependency rules of esp_hosted's newer releases (its USB
-# transports, "== 1"), which the component manager reads while solving the
-# Tab5's dependencies; no Kconfig file defined them, and that solve stopped
-# ("Missing required kconfig option after retry"). 0: esp_hosted stays on
-# 2.12.9 (idf_component.yml), without them.
-menu "esp_hosted USB transports (unused)"
-    depends on IDF_TARGET_ESP32P4
-
-    config ESP_HOSTED_HOST_USB_CDC_ACM_MANIFEST
-        int "USB CDC-ACM (unused)"
-        default 0
-    config ESP_HOSTED_HOST_USB_CHERRYUSB_MANIFEST
-        int "CherryUSB (unused)"
-        default 0
-    config ESP_HOSTED_HOST_USB_RNDIS_MANIFEST
-        int "USB RNDIS (unused)"
-        default 0
 
 endmenu

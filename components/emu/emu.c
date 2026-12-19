@@ -27,9 +27,6 @@
 #include "emu/touch.h"
 #include "emu_internal.h"
 #include "emudbg.h"
-#if CONFIG_IDF_TARGET_ESP32P4
-#include "tab5.h"
-#endif
 
 #define VIEW_H          BOARD_LCD_V_RES
 #define PRESENT_MS      40
@@ -1187,10 +1184,8 @@ void emu_run(const emu_machine_t *machine)
 {
     M = machine;
     s_pause_lock = xSemaphoreCreateMutex();
-    /* Local time for everything that shows it (the machines' clocks, the
-     * setup screen, FAT's file times) before anything does: net_init() set
-     * it, so with no network (the Tab5's C6 not starting) the clock chip's
-     * UTC showed as local time
+    /* Set local time rules before initializing the machine,
+     * storage and optional network services.
      */
     setenv("TZ", CONFIG_EMU_TIMEZONE, 1);
     tzset();
@@ -1222,9 +1217,6 @@ void emu_run(const emu_machine_t *machine)
     if (M->reserve_memory) {
         M->reserve_memory();
     }
-#if CONFIG_IDF_TARGET_ESP32P4
-    tab5_init();            /* the C6 boots meanwhile */
-#endif
 
     bool sd = sdcard_mount();
     s_info.sd_card = sd;
@@ -1246,16 +1238,10 @@ void emu_run(const emu_machine_t *machine)
     }
     touch_init();
     emu_console_start(s_fb);
-    /* The MaTouch routes logs to UART0 when the console starts. */
     log_reset_reason();
 
-#if CONFIG_IDF_TARGET_ESP32P4
-    bool radio = tab5_radio_start();    /* WiFi and Bluetooth are the C6's */
-#else
-    bool radio = true;
-#endif
 #if CONFIG_EMU_WIFI
-    bool net = radio && net_init();     /* before BLE: WiFi needs the larger internal RAM blocks */
+    bool net = net_init();     /* before BLE: WiFi needs the larger internal RAM blocks */
 #if CONFIG_EMU_WEB
     if (net) {
         emu_web_start();
@@ -1268,21 +1254,11 @@ void emu_run(const emu_machine_t *machine)
 #endif
 #endif
 #if CONFIG_EMU_BLE_HID
-#if CONFIG_IDF_TARGET_ESP32P4
-    radio = radio && tab5_bt_start();
-#endif
-    if (err == ESP_OK && radio) {
+    if (err == ESP_OK) {
         static const ble_hid_callbacks_t callbacks = { .key = hid_key, .mouse = hid_mouse };
         ble_hid_start(&callbacks);
     }
 #endif
-#if CONFIG_IDF_TARGET_ESP32P4
-    tab5_keyboard_start(hid_key);
-#endif
-#if CONFIG_EMU_USB_HID
-    usb_hid_start(hid_key, hid_mouse);
-#endif
-    (void)radio;
     xTaskCreatePinnedToCore(stats_task, "stats", 3072, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(temperature_task, "temperature", 2560, NULL, 11,
                             &s_temperature_task, 1);
