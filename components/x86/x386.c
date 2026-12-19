@@ -908,7 +908,7 @@ static INLINE void bus_time(x86_t *c, uint32_t lin, int w)
     }
     c->dram_page = page;
     c->clk += extra;
-    c->busy = (uint16_t)(c->busy + 2 + extra);
+    c->busy += 2u + (uint32_t)extra;
 }
 
 /* The 386's bus, or the 486's cache (with paging: after the translation,

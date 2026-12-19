@@ -505,9 +505,7 @@ static NOINLINE void wr16_slow(x86_t *c, int s, uint16_t off, uint16_t v)
 static INLINE uint8_t rd8_(x86_t *c, int s, uint16_t off, const bool i286)
 {
     const x86_seg_t *g = &c->seg[s];
-    if (!i286) {
-        c->busy += c->xfer;
-    }
+    c->busy += i286 ? 1 : c->xfer;
     c->clk += c->mem_wait;
     if (LIKELY(off < g->rd_lim)) {
         return ((const uint8_t *)g->host)[off];
@@ -518,9 +516,7 @@ static INLINE uint8_t rd8_(x86_t *c, int s, uint16_t off, const bool i286)
 static INLINE void wr8_(x86_t *c, int s, uint16_t off, uint8_t v, const bool i286)
 {
     const x86_seg_t *g = &c->seg[s];
-    if (!i286) {
-        c->busy += c->xfer;
-    }
+    c->busy += i286 ? 1 : c->xfer;
     c->clk += c->mem_wait;
     if (LIKELY(off < g->wr_lim)) {
         if (!i286) {
@@ -537,9 +533,7 @@ static INLINE uint16_t rd16_(x86_t *c, int s, uint16_t off, const bool i286)
     const x86_seg_t *g = &c->seg[s];
     const uintptr_t p = g->host + off;      /* (its parity is the linear address's) */
     c->clk += c->wait[p & 1];
-    if (!i286) {
-        c->busy += 2 * c->xfer;
-    }
+    c->busy += i286 ? 1 + (uint32_t)(p & 1) : 2u * c->xfer;
     if (LIKELY(off + 1u < g->rd_lim)) {
         return (uint16_t)(((const uint8_t *)p)[0] | ((const uint8_t *)p)[1] << 8);
     }
@@ -551,9 +545,7 @@ static INLINE void wr16_(x86_t *c, int s, uint16_t off, uint16_t v, const bool i
     const x86_seg_t *g = &c->seg[s];
     const uintptr_t p = g->host + off;
     c->clk += c->wait[p & 1];
-    if (!i286) {
-        c->busy += 2 * c->xfer;
-    }
+    c->busy += i286 ? 1 + (uint32_t)(p & 1) : 2u * c->xfer;
     if (LIKELY(off + 1u < g->wr_lim)) {
         if (!i286) {
             queue_note(c, g->base + off, (const uint8_t *)p);
@@ -1382,14 +1374,14 @@ static void iopl_check(x86_t *c);
 static uint8_t in8(x86_t *c, uint16_t port)
 {
     IOPL_CHECK(c);
-    c->busy += c->xfer;
+    c->busy += c->model == X86_80286 ? 1 : c->xfer;
     return c->bus.in(c->bus.ctx, port);
 }
 
 static void out8(x86_t *c, uint16_t port, uint8_t v)
 {
     IOPL_CHECK(c);
-    c->busy += c->xfer;
+    c->busy += c->model == X86_80286 ? 1 : c->xfer;
     c->bus.out(c->bus.ctx, port, v);
 }
 
@@ -1397,7 +1389,7 @@ static uint16_t in16(x86_t *c, uint16_t port)
 {
     IOPL_CHECK(c);
     c->clk += c->wait[port & 1];
-    c->busy += 2 * c->xfer;
+    c->busy += c->model == X86_80286 ? 1 + (port & 1) : 2 * c->xfer;
     if (c->bus.inw == NULL || c->model == X86_8088 || (port & 1)) {
         uint8_t lo = c->bus.in(c->bus.ctx, port);
         return lo | c->bus.in(c->bus.ctx, (uint16_t)(port + 1)) << 8;
@@ -1409,7 +1401,7 @@ static void out16(x86_t *c, uint16_t port, uint16_t v)
 {
     IOPL_CHECK(c);
     c->clk += c->wait[port & 1];
-    c->busy += 2 * c->xfer;
+    c->busy += c->model == X86_80286 ? 1 + (port & 1) : 2 * c->xfer;
     if (c->bus.outw == NULL || c->model == X86_8088 || (port & 1)) {
         c->bus.out(c->bus.ctx, port, (uint8_t)v);
         c->bus.out(c->bus.ctx, (uint16_t)(port + 1), (uint8_t)(v >> 8));
@@ -1451,6 +1443,8 @@ static INLINE void sync(x86_t *c, const code_t *q)
 static INLINE void jump_(x86_t *c, code_t *q, uint16_t ip, const bool i286)
 {
     if (i286 && LIKELY(ip - c->win_lo < c->win_n)) {
+        c->fetched = (uint8_t)(IP(q) - c->ip0);
+        c->flush = true;
         q->base = c->win_base;
         q->p = q->base + ip;
         q->end = c->win_end;
@@ -2429,6 +2423,7 @@ static void string_bulk(x86_t *c, uint8_t op, int src)
     DI += bytes;
     CX -= n;
     c->clk += (int32_t)n * per;
+    c->busy += n * (movs ? 2u : 1u);    /* (the bus busy throughout: no code fetched) */
 }
 
 /* After sync(): a repeat cut short sets IP back to the instruction */
@@ -3664,16 +3659,16 @@ static INLINE void execute(x86_t *c, code_t *q, const bool i286)
     c->sp0 = SP;
     if (!i286) {
         c->last_prefix = ip;
-        c->busy = 0;
         c->q_lin = (c->seg[CS].base + ip) & c->addr_mask;
         c->q_log_n = 0;
     }
+    c->busy = 0;
     c->flush = false;
     c->ip_set = false;
     execute_op(c, q, i286);
     if (LIKELY(!c->ip_set)) {
         c->ip = IP(q);
-        if (!i286) {
+        if (!c->flush) {            /* (the 286's jump in its window counted them) */
             c->fetched = (uint8_t)(c->ip - ip);
         }
     }
@@ -3681,13 +3676,42 @@ static INLINE void execute(x86_t *c, code_t *q, const bool i286)
 
 /* ---- Running ---- */
 
-/* The 8088/8086's prefetch queue: the bus fetches code (4 clocks a byte on
- * the 8088, 2 on the 8086) while the instruction doesn't use it for data;
- * an instruction whose bytes aren't there yet waits for them
+/* The prefetch queue: the bus fetches code (4 clocks a byte on the 8088, 2
+ * on the 8086) while the instruction doesn't use it for data; an
+ * instruction whose bytes aren't there yet waits for them. The 286's: a
+ * word a transfer (2 clocks and the wait states: xfer) into 6 bytes, in
+ * half clocks; Intel's clocks assume a full queue, so with a wait state
+ * code that's long for its clocks (a displacement, an immediate) waits on
+ * the bus (TOPBENCH's 286s, esp32pc's TODO 2). A jump empties it (bank
+ * -1), and the instruction at its target waits for all its bytes before
+ * it runs: Intel's +m (a byte a clock without wait states). And a data
+ * transfer waits a clock for the fetch under way (two at most an
+ * instruction), whether or not the code keeps the bus busy: without it the
+ * real 286s' straight code (TOPBENCH's opcodes, addressing and 3D tests)
+ * ran 7-13% slower than this.
  */
-static inline int32_t queue_time(x86_t *c, int32_t t)
+static INLINE int32_t queue_time(x86_t *c, int32_t t, const bool i286)
 {
-    if (c->model == X86_80286) {
+    if (i286) {
+        const int per = c->xfer;
+        int cost = c->fetched * per;
+        int avail = 2 * (t - (int32_t)c->busy * per);
+        const int waits = c->busy < 2 ? (int)c->busy : 2;
+        if (c->bank < 0) {
+            t += (cost + 1) >> 1;
+            cost = 0;
+        } else {
+            avail += c->bank;
+        }
+        if (avail < cost) {
+            t += (cost - avail + 1) >> 1;
+            avail = cost;
+        } else {
+            avail += 2 * waits;     /* (the fetch went on meanwhile) */
+        }
+        avail -= cost;
+        t += waits;
+        c->bank = (int16_t)(c->flush ? -1 : avail > 6 * per ? 6 * per : avail);
         return t;
     }
     const int per = c->model == X86_8088 ? 4 : 2;
@@ -3721,7 +3745,7 @@ static void take_interrupt(x86_t *c)
         c->clk += 61;
     }
     c->ext = false;
-    c->bank = 0;
+    c->bank = c->model == X86_80286 ? -1 : 0;
 }
 
 /* Writes during an 8088/8086 instruction against the bytes its queue had
@@ -3799,6 +3823,7 @@ static void deliver_fault(x86_t *c)
     }
     c->ext = false;
     c->faulting = 0;
+    c->bank = c->model == X86_80286 ? -1 : 0;   /* (the handler's code from an empty queue) */
 }
 
 #if EMUDBG_ENABLED
@@ -3854,14 +3879,10 @@ static INLINE void run_body(x86_t *c, const bool i286, const bool dbg)
         x86_host_hook(c);
 #endif
         execute(c, &q, i286);
-        if (i286) {
-            clk = c->clk;
-        } else {
-            clk += queue_time(c, c->clk - clk);
-            c->clk = clk;
-            if (UNLIKELY(c->q_log_n)) {
-                queue_check(c);
-            }
+        clk += queue_time(c, c->clk - clk, i286);
+        c->clk = clk;
+        if (!i286 && UNLIKELY(c->q_log_n)) {
+            queue_check(c);
         }
         n++;
         if (UNLIKELY(trace) && !c->inhibit) {
@@ -3870,7 +3891,7 @@ static INLINE void run_body(x86_t *c, const bool i286, const bool dbg)
             interrupt(c, 1);                /* TF: after the instruction */
             c->clk += 50;
             clk = c->clk;
-            c->bank = 0;
+            c->bank = i286 ? -1 : 0;
             n++;
         }
         if (UNLIKELY(c->resync)) {
@@ -3956,7 +3977,7 @@ int32_t x86_step(x86_t *c)
     } else {
         step_one(c);
     }
-    int32_t t = queue_time(c, c->clk);
+    int32_t t = queue_time(c, c->clk, c->model == X86_80286);
     c->single = false;
     c->in_run = false;
     c->clk = 0;
@@ -4096,6 +4117,9 @@ void x86_set_wait(x86_t *c, int waits)
         x86_set_dram(c, 12, waits, waits);
     }
     c->mem_wait = (uint8_t)waits;
+    if (c->model == X86_80286) {
+        c->xfer = (uint8_t)(2 + waits);
+    }
     c->wait[0] = (uint8_t)(c->model == X86_8088 ? 4 + waits : waits);
     c->wait[1] = (uint8_t)(c->model >= X86_80286 ? 2 + 2 * waits : 4 + 2 * waits);
 }

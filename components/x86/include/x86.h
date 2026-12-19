@@ -305,8 +305,8 @@ struct x86 {
         uint16_t sp0;
     };
     uint16_t last_prefix;           /* IP of its last prefix (the 8086's resumed strings) */
-    int16_t bank;                   /* the prefetch queue's fill, in clocks of fetching (8088, 8086) */
-    uint16_t busy;                  /* clocks the instruction's data transfers took the bus */
+    int16_t bank;                   /* the prefetch queue's fill, in clocks of fetching (8088, 8086; the 286's half clocks) */
+    uint32_t busy;                  /* clocks the instruction's data transfers took the bus (the 286: transfers) */
     uint8_t fetched;                /* bytes the instruction took from the queue */
     uint8_t max_len;                /* the longest instruction (the 286's 10; 255: no limit) */
     bool flush;                     /* it jumped: the queue starts empty */
@@ -319,7 +319,7 @@ struct x86 {
     uint8_t faulting;               /* faults while delivering one (double fault, shutdown) */
     uint8_t wait[2];                /* extra clocks of a word transfer at an even, odd address */
     uint8_t mem_wait;               /* wait states of each memory transfer (x86_set_wait()) */
-    uint8_t xfer;                   /* bus clocks of a byte transfer (8088, 8086: 4) */
+    uint8_t xfer;                   /* bus clocks of a byte transfer (8088, 8086: 4; the 286's 2 and its wait states) */
     /* The code window: IPs win_lo to win_lo + win_n - 1 (one page, the
      * segment's end) are at host address win_base + IP. Empty (win_n 0)
      * when CS, the page table or the A20 gate change.

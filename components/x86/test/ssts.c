@@ -20,7 +20,10 @@
  * pages writable instead, the core's direct writes tested; stray writes not
  * seen then). -v prints
  * each failure, -n the first N failures of a file, -t compares the clocks
- * with the test's cycles (statistics only).
+ * with the test's cycles (statistics only): the mean distance, and each
+ * file's line "T <file> <cycles less clocks> <its mean distance> <tests>"
+ * (the 286's tests each from a jump: its queue empty; most of them 8
+ * short, the HALT after the instruction).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -301,6 +304,10 @@ static int expected_at(const test_t *t, uint32_t a, bool *listed)
     return 0;
 }
 
+static double file_dsum, file_rsum;     /* -t: a file's cycles less clocks */
+static long file_dn;
+static int file_d[16384];
+
 static bool run_test(const test_t *t, uint16_t flags_mask, char *why, size_t len)
 {
     x86_reset(&cpu);
@@ -309,6 +316,9 @@ static bool run_test(const test_t *t, uint16_t flags_mask, char *why, size_t len
     }
     set_regs(t->init.regs);
     written_n = 0;
+    if (cpu.model == X86_80286) {
+        cpu.bank = -1;              /* (each test from a jump: the queue empty) */
+    }
     int32_t clocks = x86_step(&cpu);
 
     bool ok = true;
@@ -361,6 +371,11 @@ static bool run_test(const test_t *t, uint16_t flags_mask, char *why, size_t len
     if (timing && t->cycles) {
         time_err += abs((int)clocks - (int)t->cycles);
         time_n++;
+        if (file_dn < (long)(sizeof(file_d) / sizeof(file_d[0]))) {
+            file_d[file_dn++] = (int)t->cycles - clocks;
+            file_dsum += (int)t->cycles - clocks;
+            file_rsum += (int)t->cycles - clocks;
+        }
     }
 
     /* Clear what the test touched */
@@ -379,9 +394,6 @@ static bool run_test(const test_t *t, uint16_t flags_mask, char *why, size_t len
 /* ---- The 386 ---- */
 
 static bool is386;
-static double file_dsum, file_rsum;     /* -t: a file's cycles less clocks */
-static long file_dn;
-static int file_d[16384];
 static uint32_t file_m32[E_COUNT], file_mhave32;     /* a file's own RM32 */
 
 /* 80386.csv's f_umask by opcode ("F7", "0FA0") and group (reg + 1, 0: all) */
@@ -679,7 +691,7 @@ static void run_file(const char *path)
     if (file_failed) {
         printf("%-14s %6ld/%ld failed\n", base, file_failed, file_total);
     }
-    if (is386 && timing && file_dn) {
+    if (timing && file_dn) {
         double mean = file_dsum / file_dn, dev = 0;
         for (long k = 0; k < file_dn; k++) {
             dev += file_d[k] > mean ? file_d[k] - mean : mean - file_d[k];
