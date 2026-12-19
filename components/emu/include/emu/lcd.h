@@ -5,9 +5,8 @@
 
 /* Bring up the panel and backlight. Returns the RGB565 picture
  * (BOARD_LCD_H_RES x BOARD_LCD_V_RES, PSRAM) or NULL on failure.
- * MaTouch: the RGB panel's own framebuffer, pixels written there show up on
- * the next refresh. Tab5: a landscape copy that lcd_flush() puts onto the
- * portrait panel.
+ * Waveshare: a landscape picture that lcd_flush() rotates into
+ * the portrait DSI framebuffer.
  */
 uint16_t *lcd_init(void);
 
@@ -20,12 +19,12 @@ static inline void lcd_flush(int y0, int y1)
 }
 #endif
 
-/* Tab5: rows straight onto the panel, past the landscape copy (the
+/* Rows straight onto the DSI panel, past the landscape copy (the
  * presenter's: a row written there, read back and turned cost about four
  * times the PSRAM traffic). n rows of w pixels, w apart, in internal RAM, at
  * (x, y) of the picture; x and w multiples of LCD_STRIP_COLS, y and n of
  * LCD_STRIP_ROWS (the PPA's tail, DIG-734). The copy keeps what it had: an
- * lcd_flush() of those rows puts that back. MaTouch: none (LCD_STRIPS 0).
+ * lcd_flush() of those rows puts that back.
  *
  * The PPA turns a strip after lcd_put_strip() returns, while the caller
  * makes the next one: its memory must stay as it is until
@@ -59,8 +58,8 @@ static inline void lcd_strips_wait(int n)
  */
 void lcd_read(int y, int n, uint16_t *dst);
 
-/* MaTouch: how often the RGB panel's output got out of step with the
- * picture (refill interrupts lost to a flash write or a busy core 0) and
- * was put right at the next VSYNC (components/esp_lcd); 0 on the Tab5
+/* Legacy RGB bounce-buffer resynchronization metric.
+ * Not applicable to the Waveshare DSI backend: returns zero.
+ * This is not a general display error counter.
  */
 uint32_t lcd_resyncs(void);

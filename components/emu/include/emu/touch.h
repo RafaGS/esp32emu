@@ -2,10 +2,16 @@
 
 #include <stdbool.h>
 
-/* The touch panel. Call after lcd_init() (MaTouch: it pulses the shared
- * reset; Tab5: the BSP has found out which panel it is)
+/* Initialize the Waveshare GT911 through the BSP.
+ * Call after lcd_init().
  */
 bool touch_init(void);
+
+/* Read the Goodix product ID through the initialized controller.
+ * id must point to a buffer of at least five bytes.
+ * Returns false if the controller is unavailable or the read fails.
+ */
+bool touch_controller_id(char id[5]);
 
 /* First touch point in picture pixels (BOARD_LCD_H_RES x BOARD_LCD_V_RES);
  * false if no touch panel

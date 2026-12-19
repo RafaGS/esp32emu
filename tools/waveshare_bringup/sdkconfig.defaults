@@ -1,0 +1,9 @@
+# The consumer's own settings; the board's defaults file follows it.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# the exFAT fork of fatfs (components/fatfs) requires long file names
+CONFIG_FATFS_LFN_HEAP=y
+# the runtime's stats task reads each core's idle time
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y

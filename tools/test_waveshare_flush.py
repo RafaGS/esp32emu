@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check actual Tab5 flush interval coverage and rotated DMA tail sizes.
+"""Check actual Waveshare flush interval coverage and rotated DMA tail sizes.
 
 The PPA and mutex calls are mocked. Requires ASan/UBSan in the C compiler.
 """
@@ -14,7 +14,7 @@ HEAD = r"""
 #include <assert.h>
 #include <stdio.h>
 #include <limits.h>
-#define BOARD_LCD_V_RES 720
+#define BOARD_LCD_V_RES @BOARD_LCD_V_RES@
 #define portMAX_DELAY 0
 #define ESP_OK 0
 #define ESP_LOGW(...) ((void)0)
@@ -35,7 +35,7 @@ TAIL = r"""
 static void check(int first, int end)
 {
     int clipped_first = first < 0 ? 0 : first;
-    int clipped_end = end > 720 ? 720 : end;
+    int clipped_end = end > BOARD_LCD_V_RES ? BOARD_LCD_V_RES : end;
     called = locks = 0;
     lcd_flush(first, end);
     if (clipped_first >= clipped_end) {
@@ -43,7 +43,7 @@ static void check(int first, int end)
         return;
     }
     assert(called == 1 && !locks);
-    assert(lo >= 0 && hi <= 720 && lo < hi);
+    assert(lo >= 0 && hi <= BOARD_LCD_V_RES && lo < hi);
     assert(lo <= clipped_first && hi >= clipped_end);
     assert(!(lo & 7) && !(hi & 7));
     assert((clipped_first - lo) + (hi - clipped_end) <= 14);
@@ -62,7 +62,7 @@ int main(void)
             cases++;
         }
     }
-    int extremes[] = {INT_MIN, -1, 0, 1, 719, 720, 721, INT_MAX};
+    int extremes[] = {INT_MIN, -1, 0, 1, (BOARD_LCD_V_RES - 1), BOARD_LCD_V_RES, (BOARD_LCD_V_RES + 1), INT_MAX};
     for (int first = 0; first < 8; first++) {
         for (int end = 0; end < 8; end++) {
             check(extremes[first], extremes[end]);
@@ -71,15 +71,42 @@ int main(void)
     }
     s_ppa = 0;
     called = 0;
-    lcd_flush(0, 720);
+    lcd_flush(0, BOARD_LCD_V_RES);
     assert(!called);
     printf("PASS %u flush interval/coverage/tail cases and disabled PPA\n", cases);
 }
 """
 
 
+def board_height():
+    board = (
+        ROOT / "components/emu/include/emu/board_waveshare_p4.h"
+    ).read_text()
+
+    values = []
+
+    for line in board.splitlines():
+        fields = line.split()
+
+        if (
+            len(fields) >= 3
+            and fields[0] == "#define"
+            and fields[1] == "BOARD_LCD_V_RES"
+        ):
+            values.append(int(fields[2]))
+
+    if len(values) != 1 or values[0] <= 0:
+        raise RuntimeError("Cannot resolve BOARD_LCD_V_RES")
+
+    return values[0]
+
+
 def main():
-    source = (ROOT / "components/emu/lcd_tab5.c").read_text()
+    global HEAD
+    HEAD = HEAD.replace(
+        "@BOARD_LCD_V_RES@", str(board_height())
+    )
+    source = (ROOT / "components/emu/lcd_waveshare.c").read_text()
     begin = source.index("void lcd_flush(")
     end = source.index("\n/*", begin)
     with tempfile.TemporaryDirectory(prefix="emu-flush-test-") as temp:

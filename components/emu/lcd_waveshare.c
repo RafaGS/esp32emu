@@ -1,16 +1,15 @@
 /*
- * M5Stack Tab5 display: the BSP's MIPI-DSI panel (ILI9881C, ST7123 or
- * ST7121, it finds out which), 720x1280 portrait with its framebuffer in
- * PSRAM. The runtime draws a 1280x720 landscape picture; lcd_flush() has
- * the PPA turn the changed rows by 90 degrees into the panel's framebuffer.
+ * Waveshare ESP32-P4 MIPI-DSI display: JD9365, 800x1280 portrait,
+ * with its framebuffer in PSRAM. The runtime draws a 1280x800
+ * landscape picture; lcd_flush() has the PPA turn the changed
+ * rows by 90 degrees into the panel's framebuffer.
  * The presenter's rows go there straight from internal RAM
  * (lcd_put_strip()), past the landscape copy, the PPA turning a strip while
  * the presenter makes the next.
  */
 #include <string.h>
-#include "bsp/m5stack_tab5.h"
+#include "bsp/esp32_p4_platform.h"
 #include "bsp/display.h"
-#include "driver/i2c_master.h"
 #include "driver/ppa.h"
 #include "esp_cache.h"
 #include "esp_heap_caps.h"
@@ -23,9 +22,14 @@
 #include "emu/board.h"
 #include "emu/lcd.h"
 
-#define ST712X_TOUCH_ADDR   0x55
-#define LANE_MBPS           1000    /* the BSP's; its ST7121 boards: 965 */
-#define LANE_MBPS_ST7121    965
+_Static_assert(BOARD_LCD_H_RES == BOARD_PANEL_H,
+               "Invalid landscape width");
+_Static_assert(BOARD_LCD_V_RES == BOARD_PANEL_W,
+               "Invalid landscape height");
+_Static_assert(BOARD_LCD_V_RES % LCD_STRIP_ROWS == 0,
+               "Invalid strip row alignment");
+_Static_assert(BOARD_LCD_H_RES % LCD_STRIP_COLS == 0,
+               "Invalid strip column alignment");
 
 static const char *TAG = "lcd";
 
@@ -36,33 +40,6 @@ static ppa_client_handle_t s_strips;    /* lcd_put_strip()'s, not blocking */
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_turned;  /* a strip done (given by the PPA's interrupt) */
 static int s_queued;                /* strips given to the PPA, not yet counted back (s_lock) */
-
-/* The BSP drives ST7121 panels (touch firmware 1 at 0x55) a bit slower */
-static bool is_st7121(void)
-{
-    if (bsp_feature_enable(BSP_FEATURE_TOUCH, true) != ESP_OK) {
-        return false;
-    }
-    vTaskDelay(pdMS_TO_TICKS(500));
-    i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
-    if (i2c_master_probe(bus, ST712X_TOUCH_ADDR, 100) != ESP_OK) {
-        return false;
-    }
-    const i2c_device_config_t cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = ST712X_TOUCH_ADDR,
-        .scl_speed_hz = 100000,
-    };
-    i2c_master_dev_handle_t dev;
-    if (i2c_master_bus_add_device(bus, &cfg, &dev) != ESP_OK) {
-        return false;
-    }
-    const uint8_t reg[2] = { 0, 0 };
-    uint8_t version = 0;
-    esp_err_t err = i2c_master_transmit_receive(dev, reg, sizeof(reg), &version, 1, 100);
-    i2c_master_bus_rm_device(dev);
-    return err == ESP_OK && version == 1;
-}
 
 /* A block of a landscape picture (pic_w x pic_h, the block w x n from
  * (in_x, in_y)) onto the panel at (x, y) of the landscape picture: a quarter
@@ -222,20 +199,10 @@ static bool rotation_works(void)
 
 uint16_t *lcd_init(void)
 {
-    if (bsp_i2c_init() != ESP_OK) {
-        ESP_LOGE(TAG, "I2C bus failed");
-        return NULL;
-    }
-    const bsp_display_config_t cfg = {
-        .dsi_bus = {
-            .phy_clk_src = 0,       /* the driver's default */
-            .lane_bit_rate_mbps = is_st7121() ? LANE_MBPS_ST7121 : LANE_MBPS,
-        },
-    };
     esp_lcd_panel_handle_t panel;
     esp_lcd_panel_io_handle_t io;
     void *fb = NULL;
-    esp_err_t err = bsp_display_new(&cfg, &panel, &io);
+    esp_err_t err = bsp_display_new(NULL, &panel, &io);
     if (err == ESP_OK) {
         err = esp_lcd_panel_disp_on_off(panel, true);
     }
@@ -258,7 +225,7 @@ uint16_t *lcd_init(void)
         .max_pending_trans_num = LCD_STRIP_BUFFERS,
     };
     const ppa_event_callbacks_t done = { .on_trans_done = strip_turned };
-    if (s_picture == NULL || s_turned == NULL || ppa_register_client(&ppa, &s_ppa) != ESP_OK ||
+    if (s_picture == NULL || s_lock == NULL || s_turned == NULL || ppa_register_client(&ppa, &s_ppa) != ESP_OK ||
         ppa_register_client(&strips, &s_strips) != ESP_OK ||
         ppa_client_register_event_callbacks(s_strips, &done) != ESP_OK) {
         ESP_LOGE(TAG, "no picture buffer or PPA");
@@ -268,7 +235,10 @@ uint16_t *lcd_init(void)
         ESP_LOGW(TAG, "PPA rotation is not the expected one: the picture will be turned");
     }
 
-    bsp_display_brightness_set(BOARD_LCD_BRIGHTNESS);
+    esp_err_t light = bsp_display_brightness_set(BOARD_LCD_BRIGHTNESS);
+    if (light != ESP_OK) {
+        ESP_LOGW(TAG, "backlight: %s", esp_err_to_name(light));
+    }
     ESP_LOGI(TAG, "MIPI-DSI panel %dx%d ready, shown as %dx%d", BOARD_PANEL_W, BOARD_PANEL_H,
              BOARD_LCD_H_RES, BOARD_LCD_V_RES);
     return s_picture;
@@ -276,5 +246,8 @@ uint16_t *lcd_init(void)
 
 uint32_t lcd_resyncs(void)
 {
-    return 0;       /* no bounce buffers: the DSI panel's DMA reads its framebuffer */
+    /* Legacy RGB bounce-buffer metric: not applicable to DSI.
+     * Zero does not certify that the display is fault-free.
+     */
+    return 0;
 }
