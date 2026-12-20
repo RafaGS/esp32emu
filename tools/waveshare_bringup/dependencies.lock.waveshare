@@ -402,7 +402,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32p4
@@ -473,6 +473,7 @@ direct_dependencies:
 - idf
 - lvgl/lvgl
 - waveshare/esp32_p4_platform
-manifest_hash: 8571bde8d2cc42f14569eaa484931c21657a5c8d591330f2a7222b9b39e8dfd7
+- waveshare/esp_lcd_hx8394
+manifest_hash: 757a85803b6059272281fb55664b8c5ed07f8b94d31231a41a5b73803cce9888
 target: esp32p4
 version: 2.0.0

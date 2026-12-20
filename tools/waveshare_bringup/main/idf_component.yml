@@ -1,3 +1,6 @@
 # The same BSP version the runtime pins (components/emu/idf_component.yml)
 dependencies:
   waveshare/esp32_p4_platform: "2.0.1"
+  waveshare/esp_lcd_hx8394:
+    version: "==2.1.0"
+    require: "no"
