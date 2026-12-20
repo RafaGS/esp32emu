@@ -8,11 +8,19 @@
  */
 typedef int (*speaker_render_t)(int16_t *dst, int frames);
 
-/* Stream sound to the speaker at `rate` Hz. Runs its own task on core 0.
- * MaTouch: the MAX98357A amp takes over GPIO19/20, so the native USB port
- * goes away. Tab5: the ES8388 codec.
+/* Stream stereo frames at `rate` Hz via the Waveshare ES8311 (dual mono).
+ * Runs a task on core 0. Start/stop/load/save are control-task operations;
+ * serialize them, and never invoke them from the render callback.
+ * A repeated start of the same active, healthy stream is harmless.
  */
 bool speaker_start(int rate, speaker_render_t render);
+
+/* Cooperative stop. True confirms no further callback/codec accesses by
+ * the worker and a successful close (or no active stream). False indicates
+ * timeout or fault; no foreign task deletion or resource reclamation.
+ * A successful stop permits reopening the retained codec.
+ */
+bool speaker_stop(void);
 
 /* The volume (0-100, the setup screen's slider; the samples are scaled by
  * its square, so the slider feels even) and mute, both live. Kept in NVS

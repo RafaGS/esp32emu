@@ -14,6 +14,7 @@
  * Nothing here is a result until the board shows it: every output says what
  * the code did, and what only your eyes and ears can confirm.
  */
+#include <stdatomic.h>
 #include <dirent.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -533,7 +534,7 @@ static void cmd_sd(void)
 
 /* ---- Audio ---- */
 
-static volatile bool s_tone;
+static _Atomic bool s_tone;
 static uint32_t s_phase;
 
 //#define AUDIO_HZ    22255       /* esp32mac3's MAC_AUDIO_HZ */
@@ -558,7 +559,12 @@ static int tone_render(int16_t *dst, int frames)
 
 static void cmd_audio(void)
 {
+    static bool stop_failed;
     printf("-- audio --\n");
+    if (stop_failed) {
+        printf("AUDIO: FAIL (previous stop not confirmed; reboot required)\n");
+        return;
+    }
 
     speaker_load(30);
 
@@ -580,7 +586,7 @@ static void cmd_audio(void)
     mem_snapshot("after speaker_start (I2S+ES8311)");
 
     printf("  playing 440 Hz for 1.5 s, volume 60 of 100,\n"
-           "  16-bit stereo at %d Hz through ES8311 and NS4150B\n",
+           "  16-bit dual mono at %d Hz through ES8311 and NS4150B\n",
            AUDIO_HZ);
 
     s_tone = true;
@@ -590,7 +596,11 @@ static void cmd_audio(void)
     /* Stop generating the tone, then stop the audio subsystem. */
     s_tone = false;
 
-    speaker_stop();
+    if (!speaker_stop()) {
+        stop_failed = true;
+        printf("AUDIO: FAIL (speaker stop or stream fault; resources retained)\n");
+        return;
+    }
 
     printf("AUDIO: stop complete; missing frames: %u\n",
            (unsigned)speaker_missing_frames());
