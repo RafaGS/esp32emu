@@ -10,6 +10,7 @@
  *   audio         a short 440 Hz tone through the codec
  *   memory        heap report and the snapshots taken after each step
  *   all           sd, display, touch (15 s), audio, memory
+ *   stress [s]    concurrent LCD/touch, SD and audio (30 s, q stops)
  *
  * Nothing here is a result until the board shows it: every output says what
  * the code did, and what only your eyes and ears can confirm.
@@ -102,7 +103,7 @@ static void cmd_memory(void)
     }
     if (s_nsnaps >= 2) {
         printf("  PSRAM taken since the first snapshot: %d bytes\n",
-               (int)s_snaps[0].psram_free - (int)s_snaps[s_nsnaps - 1].psram_free);
+               (int)s_snaps[0].psram_free - (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     }
 }
 
@@ -535,6 +536,7 @@ static void cmd_sd(void)
 /* ---- Audio ---- */
 
 static _Atomic bool s_tone;
+static bool s_audio_stop_failed;
 static uint32_t s_phase;
 
 //#define AUDIO_HZ    22255       /* esp32mac3's MAC_AUDIO_HZ */
@@ -559,9 +561,8 @@ static int tone_render(int16_t *dst, int frames)
 
 static void cmd_audio(void)
 {
-    static bool stop_failed;
     printf("-- audio --\n");
-    if (stop_failed) {
+    if (s_audio_stop_failed) {
         printf("AUDIO: FAIL (previous stop not confirmed; reboot required)\n");
         return;
     }
@@ -597,13 +598,279 @@ static void cmd_audio(void)
     s_tone = false;
 
     if (!speaker_stop()) {
-        stop_failed = true;
+        s_audio_stop_failed = true;
         printf("AUDIO: FAIL (speaker stop or stream fault; resources retained)\n");
         return;
     }
 
     printf("AUDIO: stop complete; missing frames: %u\n",
            (unsigned)speaker_missing_frames());
+}
+
+/* ---- Concurrent peripheral stress (single command owner) ---- */
+
+#define STRESS_SD_INTERVAL_MS 100
+#define STRESS_JOIN_MS 15000
+
+typedef struct {
+    atomic_bool stop, done, failed;
+    atomic_uint blocks;
+    uint8_t *wbuf, *rbuf;
+} stress_sd_t;
+
+/* Static lifetime: a timeout never leaves a worker with a dangling pointer. */
+static stress_sd_t s_stress_sd;
+static atomic_uint s_stress_frames;
+
+static int stress_render(int16_t *dst, int frames)
+{
+    int n = tone_render(dst, frames);
+    atomic_fetch_add(&s_stress_frames, (unsigned)n);
+    return n;
+}
+
+static bool stress_sd_cycle(stress_sd_t *s, unsigned sequence)
+{
+    char path[96];
+    snprintf(path, sizeof(path), SDCARD_MOUNT_POINT "/ESP32EMU_STRESS_%08" PRIx32 "_%08x.TMP",
+             (uint32_t)esp_timer_get_time(), sequence);
+    for (unsigned i = 0; i < SD_TEST_BYTES; ++i) {
+        s->wbuf[i] = (uint8_t)(i * 31u + (i >> 8) + sequence * 17u + (sequence >> 8));
+    }
+    FILE *f = fopen(path, "wbx");
+    if (!f) {
+        printf("STRESS SD: cannot exclusively create %s\n", path);
+        return false;
+    }
+    size_t written = fwrite(s->wbuf, 1, SD_TEST_BYTES, f);
+    int write_close = fclose(f);
+    bool ok = written == SD_TEST_BYTES && write_close == 0;
+    if (ok) {
+        f = fopen(path, "rb");
+        if (!f) {
+            ok = false;
+        } else {
+            size_t read = fread(s->rbuf, 1, SD_TEST_BYTES, f);
+            bool read_error = ferror(f) != 0;
+            int read_close = fclose(f);
+            ok = read == SD_TEST_BYTES && !read_error && read_close == 0 &&
+                 memcmp(s->wbuf, s->rbuf, SD_TEST_BYTES) == 0;
+        }
+    }
+    /* Only delete the path this cycle created. No wildcard cleanup. */
+    if (remove(path) != 0) {
+        printf("STRESS SD: remove failed: %s\n", path);
+        ok = false;
+    }
+    return ok;
+}
+
+static void stress_sd_worker(void *arg)
+{
+    stress_sd_t *s = arg;
+    while (!atomic_load(&s->stop)) {
+        unsigned n = atomic_load(&s->blocks);
+        if (!stress_sd_cycle(s, n)) {
+            atomic_store(&s->failed, true);
+            break;
+        }
+        atomic_fetch_add(&s->blocks, 1);
+        TickType_t delay = pdMS_TO_TICKS(STRESS_SD_INTERVAL_MS);
+        vTaskDelay(delay ? delay : 1);
+    }
+    heap_caps_free(s->wbuf);
+    heap_caps_free(s->rbuf);
+    s->wbuf = NULL;
+    s->rbuf = NULL;
+    /* ACK is the last context access; the worker deletes itself. */
+    atomic_store(&s->done, true);
+    vTaskDelete(NULL);
+}
+
+static void stress_halt(const char *reason)
+{
+    s_tone = false;
+    printf("STRESS: FAIL_UNCERTAIN (%s); no more commands or automatic reset\n", reason);
+    fflush(stdout);
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void cmd_stress(const char *arg)
+{
+    char *tail = NULL;
+    long seconds = arg ? strtol(arg, &tail, 10) : 30;
+    if ((arg && (tail == arg || *tail)) || seconds < 1 || seconds > 600) {
+        printf("STRESS: expected duration 1..600 seconds\n");
+        return;
+    }
+    if (s_audio_stop_failed) {
+        printf("STRESS: FAIL (previous audio stop not confirmed)\n");
+        return;
+    }
+    if (!ensure_touch()) {
+        printf("STRESS: FAIL (LCD/touch unavailable)\n");
+        return;
+    }
+    if (!sdcard_mount()) {
+        if (sdcard_mount_state() != SDCARD_STATE_UNAVAILABLE) {
+            stress_halt("SD mount ownership");
+        }
+        printf("STRESS: FAIL (SD unavailable)\n");
+        return;
+    }
+    s_sd_ok = true;
+    if (bsp_display_brightness_set(60) != ESP_OK) {
+        printf("STRESS: FAIL (backlight)\n");
+        return;
+    }
+    mem_snapshot("stress before buffers/audio");
+    stress_sd_t *s = &s_stress_sd;
+    atomic_store(&s->stop, false);
+    atomic_store(&s->done, false);
+    atomic_store(&s->failed, false);
+    atomic_store(&s->blocks, 0);
+    atomic_store(&s_stress_frames, 0);
+    s->wbuf = heap_caps_malloc(SD_TEST_BYTES, MALLOC_CAP_SPIRAM);
+    s->rbuf = heap_caps_malloc(SD_TEST_BYTES, MALLOC_CAP_SPIRAM);
+    if (!s->wbuf || !s->rbuf) {
+        heap_caps_free(s->wbuf);
+        heap_caps_free(s->rbuf);
+        s->wbuf = s->rbuf = NULL;
+        printf("STRESS: FAIL (SD buffers)\n");
+        return;
+    }
+
+    /* The menu task is the sole speaker control owner. No NVS writes. */
+    speaker_load(30);
+    speaker_set_muted(false);
+    speaker_set_volume(30);
+    s_phase = 0;
+    s_tone = false;
+    if (!speaker_start(AUDIO_HZ, stress_render)) {
+        heap_caps_free(s->wbuf);
+        heap_caps_free(s->rbuf);
+        s->wbuf = s->rbuf = NULL;
+        printf("STRESS: FAIL (speaker start)\n");
+        return;
+    }
+    uint32_t missing_before = speaker_missing_frames();
+    s_tone = true;
+    if (xTaskCreatePinnedToCore(stress_sd_worker, "stress_sd", 8192, s, 5, NULL, 1) != pdPASS) {
+        s_tone = false;
+        heap_caps_free(s->wbuf);
+        heap_caps_free(s->rbuf);
+        s->wbuf = s->rbuf = NULL;
+        if (!speaker_stop()) {
+            s_audio_stop_failed = true;
+            stress_halt("audio stop after SD task creation failure");
+        }
+        printf("STRESS: FAIL (SD task creation)\n");
+        return;
+    }
+
+    printf("STRESS: %ld s, 440 Hz/30%%, full LCD flush, touch, SD 64 KiB cycles; q stops\n", seconds);
+    uint32_t frames = 0, polls = 0, contacts = 0, releases = 0, bad_coords = 0, read_fail = 0;
+    uint32_t last_frames = 0, last_polls = 0, last_blocks = 0;
+    uint32_t audio_base = atomic_load(&s_stress_frames), last_audio = audio_base;
+    uint32_t windows = 0, active_windows = 0;
+    bool was_down = false, aborted = false;
+    int64_t start = esp_timer_get_time();
+    int64_t end = start + (int64_t)seconds * 1000000;
+    int64_t report = start + 1000000;
+    while (esp_timer_get_time() < end && !atomic_load(&s->failed)) {
+        uint8_t key;
+        if (uart_read_bytes(UART_NUM_0, &key, 1, 0) > 0 && (key == 'q' || key == 'Q')) {
+            aborted = true;
+            break;
+        }
+        /* Only this task writes the picture and calls LCD/touch. */
+        int x = 0, y = 0;
+        bool down = false;
+        bool valid = touch_read(&x, &y, &down);
+        polls++;
+        if (!valid) {
+            read_fail++;
+        } else {
+            if (down && !was_down) contacts++;
+            if (!down && was_down) releases++;
+            was_down = down;
+            if (down && (x < 0 || x >= W || y < 0 || y >= H)) {
+                bad_coords++;
+                down = false;
+            }
+        }
+        fill_rect(0, 0, W, H, RGB(0, 0, 45));
+        for (int i = 0; i < W; i += 80) line_v(i, 1, GREY);
+        for (int i = 0; i < H; i += 80) line_h(i, 1, GREY);
+        fill_rect((int)((frames * 16u) % W), 100, 32, H - 200, CYAN);
+        border(4, WHITE);
+        corners(40);
+        draw_text(60, 20, 4, "STRESS", WHITE);
+        if (valid && down) fill_rect(x - 9, y - 9, 19, 19, MAGENTA);
+        lcd_flush(0, H);
+        frames++;
+
+        int64_t now = esp_timer_get_time();
+        if (now >= report) {
+            unsigned blocks = atomic_load(&s->blocks);
+            unsigned audio = atomic_load(&s_stress_frames);
+            bool active = frames > last_frames && polls > last_polls &&
+                          blocks > last_blocks && audio > last_audio;
+            windows++;
+            if (active) active_windows++;
+            printf("STRESS t=%lld ms lcd=%u touch=%u sd=%u audio=%u active=%d\n",
+                   (long long)((now - start) / 1000), (unsigned)(frames - last_frames),
+                   (unsigned)(polls - last_polls), (unsigned)(blocks - last_blocks), (unsigned)(audio - last_audio), active);
+            last_frames = frames;
+            last_polls = polls;
+            last_blocks = blocks;
+            last_audio = audio;
+            report = now + 1000000;
+        }
+        TickType_t delay = pdMS_TO_TICKS(20);
+        vTaskDelay(delay ? delay : 1);
+    }
+    int64_t elapsed = esp_timer_get_time() - start;
+    unsigned audio = atomic_load(&s_stress_frames) - audio_base;
+    unsigned blocks_at_end = atomic_load(&s->blocks);
+    atomic_store(&s->stop, true);
+    s_tone = false;
+    bool audio_ok = speaker_stop();
+    if (!audio_ok) s_audio_stop_failed = true;
+    int64_t join_end = esp_timer_get_time() + STRESS_JOIN_MS * 1000LL;
+    while (!atomic_load(&s->done) && esp_timer_get_time() < join_end) {
+        vTaskDelay(1);
+    }
+    if (!atomic_load(&s->done) || !audio_ok) {
+        stress_halt(!audio_ok ? "speaker stop" : "SD worker ACK timeout");
+    }
+    lcd_strips_wait(0);
+    /* Let FreeRTOS idle reclaim the two self-deleted task stacks. */
+    vTaskDelay(pdMS_TO_TICKS(500));
+    uint32_t missing = speaker_missing_frames() - missing_before;
+    unsigned blocks = atomic_load(&s->blocks);
+    printf("STRESS summary: ms=%lld lcd=%u polls=%u contacts=%u releases=%u invalid_xy=%u touch_fail=%u\n",
+           (long long)(elapsed / 1000), (unsigned)frames, (unsigned)polls,
+           (unsigned)contacts, (unsigned)releases, (unsigned)bad_coords, (unsigned)read_fail);
+    printf("STRESS summary: sd_cycles=%u sd_during=%u written_and_verified=%llu audio_rendered_during=%u missing=%u windows=%u/%u\n",
+           blocks, blocks_at_end, (unsigned long long)blocks * SD_TEST_BYTES,
+           audio, (unsigned)missing, (unsigned)active_windows, (unsigned)windows);
+    mem_snapshot("stress after ACKs");
+    bool ok = !aborted && !atomic_load(&s->failed) && elapsed >= seconds * 1000000LL &&
+              frames > 0 && blocks_at_end > 0 && windows > 0 && windows == active_windows &&
+              audio >= (uint64_t)AUDIO_HZ * elapsed * 9 / 10000000 &&
+              missing == 0 && bad_coords == 0 && read_fail == 0;
+    if (aborted) {
+        printf("STRESS: ABORTED (cooperative stop complete)\n");
+    } else if (!ok) {
+        printf("STRESS: FAIL (see counters)\n");
+    } else if (contacts == 0 || releases == 0) {
+        printf("STRESS: INCOMPLETE (no physical contact/release)\n");
+    } else {
+        printf("STRESS: PASS_COUNTERS (visual and audible checks still required)\n");
+    }
 }
 
 /* ---- Boot report and menu ---- */
@@ -625,7 +892,7 @@ static void boot_report(void)
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     printf("peripherals  : none initialised yet; each test starts what it needs\n");
     mem_snapshot("boot");
-    printf("commands     : display [0-5]  backlight N  touch [s]  sd  audio  memory  all  help\n");
+    printf("commands     : display [0-5]  backlight N  touch [s]  sd  audio  memory  all  stress [s]  help\n");
 }
 
 static void run_all(void)
@@ -657,6 +924,8 @@ static void handle(char *line)
         cmd_audio();
     } else if (!strcmp(cmd, "memory")) {
         cmd_memory();
+    } else if (!strcmp(cmd, "stress")) {
+        cmd_stress(arg);
     } else if (!strcmp(cmd, "all")) {
         run_all();
     } else {
