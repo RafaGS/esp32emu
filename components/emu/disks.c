@@ -163,11 +163,16 @@ static int list_folder(const char *folder, bool carts, char **list, int n)
         if (e->d_type != DT_DIR && is_image(e->d_name) && is_cart(e->d_name) == carts &&
             (!carts || listed_cart(e->d_name))) {
             list[n] = strdup(e->d_name);
-        } else if (!carts && e->d_type == DT_DIR && s_cfg.folders && e->d_name[0] != '.' &&
-                   strlen(e->d_name) < DISKS_NAME_LEN - 2) {
-            list[n] = malloc(strlen(e->d_name) + 2);
+        } else if (!carts && e->d_type == DT_DIR && s_cfg.folders && e->d_name[0] != '.') {
+            size_t len = strlen(e->d_name);
+            if (len >= DISKS_NAME_LEN - 2) {
+                continue;
+            }
+            list[n] = malloc(len + 2);
             if (list[n] != NULL) {
-                sprintf(list[n], "%s/", e->d_name);
+                memcpy(list[n], e->d_name, len);
+                list[n][len] = '/';
+                list[n][len + 1] = '\0';
             }
         } else {
             continue;
