@@ -176,18 +176,19 @@ void emu_measure_temperature(void);
 /* Cold reset from the emulation task */
 void emu_request_reset(void);
 
-/* Run fn with the emulation stopped between frames (or right away when it
- * isn't running). False if the setup screen holds it.
+/* Run fn only on a started machine, after CPU and presenter pause ACKs.
+ * False if unavailable, busy, or a pause acknowledgement times out.
  */
 bool emu_paused(void (*fn)(void *arg), void *arg);
 
-/* Start the machine again with its current settings (paused meanwhile) */
+/* Start the running machine again after CPU, presenter and audio ACKs.
+ * A failed initialization/reopen leaves it stopped; no automatic retry.
+ */
 bool emu_restart(void);
 
 /* Take the machine's offer for a drive's disk (disks_config_t.offer): its
- * settings change and a running machine restarts with them (with the old
- * ones again if it can't start). False if there is none, or the setup
- * screen holds the machine.
+ * settings change and a running machine restarts with them.
+ * False if unavailable or restart fails; no automatic second start.
  */
 bool emu_take_offer(int drive);
 

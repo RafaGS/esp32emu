@@ -35,6 +35,9 @@ BASE64_LINE = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+
 
 
 def is_native_usb(name):
+    # Waveshare's WCH USB-UART bridge also enumerates as ttyACM.
+    if "1a86_usb_single_serial" in name.lower():
+        return False
     return "usbmodem" in name or os.path.basename(os.path.realpath(name)).startswith("ttyACM")
 
 
@@ -95,6 +98,8 @@ def screenshot(port, out_png, command=b"s"):
     end = time.time() + 60
     while time.time() < end and b"EMUSCREEN END" not in data[-4096:]:
         data += port.read(65536)
+        if b"EMUSCREEN ERROR" in data or b"EMUERROR" in data:
+            sys.exit("device refused the screen dump")
     if b"EMUSCREEN END" not in data:
         sys.exit("timed out waiting for the screen dump")
 
@@ -114,6 +119,8 @@ def screenshot(port, out_png, command=b"s"):
             # Log lines from other tasks may land in between: skip them
             chunks.append(base64.b64decode(line))
     pixels = b"".join(chunks)
+    if width is None or height is None or width <= 0 or height <= 0:
+        sys.exit("missing or invalid screen dimensions")
     if len(pixels) != width * height * 2:
         sys.exit(f"screen dump incomplete: {len(pixels)} of {width * height * 2} bytes")
     write_png(width, height, pixels, out_png, repeat)

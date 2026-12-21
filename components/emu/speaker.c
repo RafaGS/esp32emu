@@ -2,9 +2,11 @@
  * Waveshare ESP32-P4: ES8311 + power amplifier through BSP 2.0.1.
  * Keep the machine's stereo frame contract and the I2S clock as master.
  * The physical speaker is mono; send the same averaged sample in both
- * slots, at the requested frame rate (no resampling).
+ * slots, at a fixed codec rate; resample the machine clock when needed.
  */
 #include <stdatomic.h>
+#include <string.h>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -14,6 +16,8 @@
 #include "esp_codec_dev.h"
 
 #define CHUNK_FRAMES    256
+#define OUTPUT_HZ       22050u
+#define INPUT_FRAMES    4096u
 #define STACK           4096
 #define STOP_TIMEOUT_MS 2000
 #define NVS_NAMESPACE   "speaker"
@@ -101,12 +105,72 @@ static bool output_start(int rate)
     return true;
 }
 
+/* Boot-owned scratch space. Only STARTING may reset it, before the
+ * worker is released; only the worker uses it until its stop ACK. */
+static int16_t *s_input;
+static size_t s_have;
+static uint64_t s_phase, s_step;
+
+static bool resampler_prepare(int rate)
+{
+    uint64_t step = (((uint64_t)rate << 32) + OUTPUT_HZ / 2) / OUTPUT_HZ;
+    uint64_t needed = ((CHUNK_FRAMES * step + UINT32_MAX) >> 32) + 3;
+    if (!step || needed > INPUT_FRAMES) return false;
+    if ((unsigned)rate != OUTPUT_HZ && s_input == NULL) {
+        s_input = heap_caps_malloc(INPUT_FRAMES * 2 * sizeof(*s_input),
+                                   MALLOC_CAP_SPIRAM);
+        if (!s_input) return false;
+    }
+    s_phase = 0;
+    s_have = 0;
+    s_step = step;
+    return true;
+}
+
+/* Source phase is relative to the retained input window. Interpolate
+ * each channel before the existing output gain and dual-mono mix. */
+static int render_output(int16_t *dst)
+{
+    if ((unsigned)s_rate == OUTPUT_HZ) return s_render(dst, CHUNK_FRAMES);
+
+    size_t needed = (size_t)((s_phase + (CHUNK_FRAMES - 1) * s_step) >> 32) + 2;
+    if (needed > INPUT_FRAMES) return 0;
+    if (s_have < needed) {
+        size_t request = needed - s_have;
+        int got = s_render(s_input + 2 * s_have, (int)request);
+        if (got < 0 || (size_t)got > request) return 0;
+        s_have += (size_t)got;
+    }
+
+    int n = 0;
+    while (n < CHUNK_FRAMES) {
+        size_t i = (size_t)(s_phase >> 32);
+        if (i + 1 >= s_have) break;
+        uint32_t frac = (uint32_t)s_phase;
+        for (int ch = 0; ch < 2; ch++) {
+            int32_t a = s_input[2 * i + ch];
+            int32_t b = s_input[2 * (i + 1) + ch];
+            dst[2 * n + ch] = (int16_t)(a + (((int64_t)(b - a) * frac) >> 32));
+        }
+        s_phase += s_step;
+        ++n;
+    }
+    if (s_have > 1) {
+        size_t drop = (size_t)(s_phase >> 32);
+        if (drop >= s_have) drop = s_have - 1;
+        s_have -= drop;
+        memmove(s_input, s_input + 2 * drop, 2 * s_have * sizeof(*s_input));
+        s_phase -= (uint64_t)drop << 32;
+    }
+    return n;
+}
+
 /* Validate the reported count, hold the last sample on a short render,
  * mix L/R using a wide accumulator, and apply software volume once.
  */
 static void render_chunk(int16_t *buf)
 {
-    int n = s_render(buf, CHUNK_FRAMES);
+    int n = render_output(buf);
     if (n < 0) n = 0;
     if (n > CHUNK_FRAMES) n = CHUNK_FRAMES;
     if (n < CHUNK_FRAMES) {
@@ -151,8 +215,8 @@ static void speaker_task(void *arg)
          * Tick-based fallback is approximate, not an I2S clock.
          */
         fallback_fraction += (uint64_t)CHUNK_FRAMES * configTICK_RATE_HZ;
-        TickType_t ticks = (TickType_t)(fallback_fraction / (unsigned)s_rate);
-        fallback_fraction %= (unsigned)s_rate;
+        TickType_t ticks = (TickType_t)(fallback_fraction / OUTPUT_HZ);
+        fallback_fraction %= OUTPUT_HZ;
         vTaskDelay(ticks ? ticks : 1);
     }
 
@@ -253,7 +317,13 @@ bool speaker_start(int rate, speaker_render_t render)
         return false;
     }
 
-    if (!output_start(rate)) {
+    if (!resampler_prepare(rate)) {
+        ESP_LOGE(TAG, "resampler setup failed for %d Hz", rate);
+        atomic_store(&s_state, state); /* no codec operation attempted */
+        return false;
+    }
+
+    if (!output_start(OUTPUT_HZ)) {
         atomic_store(&s_state, AUDIO_FAILED);
         return false;
     }
@@ -271,7 +341,7 @@ bool speaker_start(int rate, speaker_render_t render)
     }
     atomic_store(&s_state, AUDIO_RUNNING);
     xTaskNotifyGive(task);
-    ESP_LOGI(TAG, "ES8311 speaker on, %d Hz, 16-bit dual mono", rate);
+    ESP_LOGI(TAG, "ES8311 speaker on, input %d Hz, output %u Hz, 16-bit dual mono", rate, OUTPUT_HZ);
     return true;
 }
 

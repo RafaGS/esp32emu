@@ -31,7 +31,7 @@
 
 static const char *TAG = "console";
 
-#if CONFIG_EMU_SPEAKER && BOARD_SPEAKER_TAKES_USB
+#if CONFIG_EMU_BOARD_WAVESHARE || (CONFIG_EMU_SPEAKER && BOARD_SPEAKER_TAKES_USB)
 
 /* UART0 (the board's USB-to-UART bridge) */
 static void console_write(const char *data, size_t len)
@@ -42,17 +42,22 @@ static void console_write(const char *data, size_t len)
 static bool console_read_line(char *line, size_t size)
 {
     size_t n = 0;
+    bool overflow = false;
     for (;;) {
         char c;
         if (uart_read_bytes(UART_NUM_0, &c, 1, portMAX_DELAY) != 1) {
             continue;
         }
-        if (c == '\n' || n + 1 >= size) {
+        if (c == '\n') {
             line[n] = 0;
-            return true;
+            return !overflow;
         }
         if (c != '\r') {
-            line[n++] = c;
+            if (n + 1 < size) {
+                line[n++] = c;
+            } else {
+                overflow = true;  /* discard through newline, never execute fragments */
+            }
         }
     }
 }
@@ -62,7 +67,9 @@ static int log_vprintf(const char *fmt, va_list args)
 {
     char buf[256];
     int n = vsnprintf(buf, sizeof(buf), fmt, args);
-    console_write(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
+    if (n > 0) {
+        console_write(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
+    }
     return n;
 }
 
@@ -137,7 +144,9 @@ void emu_console_printf(const char *fmt, ...)
     va_start(args, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    console_write(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
+    if (n > 0) {
+        console_write(buf, n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
+    }
 }
 
 static void base64_line(const uint8_t *in, size_t len, char *out)
@@ -181,11 +190,17 @@ static void dump_screen(bool lcd)
     int repeat = 1;
     if (lcd) {
         if (s_lcd_fb == NULL) {
+            emu_console_printf("EMUSCREEN ERROR no LCD\n");
             return;
         }
         mode = (emu_screen_t){ .width = BOARD_LCD_H_RES, .height = BOARD_LCD_V_RES };
     } else {
         m->screen_mode(&mode);
+        if (mode.width <= 0 || mode.height <= 0 ||
+            mode.width > DUMP_LINE || mode.height > 2048) {
+            emu_console_printf("EMUSCREEN ERROR invalid geometry\n");
+            return;
+        }
         /* Pixel shape on the panel: view width / width wide, panel height / height tall */
         int view_w = mode.view_w > 0 ? mode.view_w : emu_view_width();
         int view_h = mode.view_h > 0 ? mode.view_h : BOARD_LCD_V_RES;
@@ -211,8 +226,12 @@ static void dump_screen(bool lcd)
      * (render_line() isn't for two tasks at once); the panel's read back
      * as the presenter left it
      */
-    if (!lcd) {
-        emu_present_hold(true);
+    if (!emu_present_hold(true)) {
+        emu_console_printf("EMUSCREEN ERROR presenter busy\n");
+        free(buf);
+        free(text);
+        free(line);
+        return;
     }
     /* stdout stays locked so log lines from other tasks wait meanwhile */
     fflush(stdout);
@@ -247,9 +266,7 @@ static void dump_screen(bool lcd)
     }
     console_write("EMUSCREEN END\n", 14);
     funlockfile(stdout);
-    if (!lcd) {
-        emu_present_hold(false);
-    }
+    emu_present_hold(false);
     free(buf);
     free(text);
     free(line);
@@ -270,8 +287,9 @@ static void print_info(void)
         }
     }
     static const char *const states[] = { "setup", "running", "paused", "halted", "stopped" };
+    const char *state = emu_failed() ? "failed" : states[info.state];
     emu_console_printf("EMUINFO %s %s mode %dx%d %d Hz signature %08lx %s\n", m->short_name,
-                       states[info.state], mode.width, mode.height, mode.hz,
+                       state, mode.width, mode.height, mode.hz,
                        emu_started() ? (unsigned long)m->screen_signature() : 0ul, line);
 }
 
@@ -409,6 +427,10 @@ static void console_task(void *arg)
         if (!command_line(line)) {
             continue;
         }
+        if (!emu_started() && line[0] != 'i') {
+            emu_console_printf("EMUERROR machine not running\n");
+            continue;
+        }
         switch (line[0]) {
         case 's':
             if (emu_started()) {
@@ -436,7 +458,7 @@ static void console_task(void *arg)
         case 'F': {
             int drive = -1, at = 0;
             if (sscanf(line + 1, " %d %n", &drive, &at) >= 1 && drive >= 0 &&
-                drive < disks_config()->drives) {
+                disks_ready() && drive < disks_config()->drives) {
                 disk_cmd_t c = { drive, line + 1 + at };
                 emu_paused(disk_command, &c);
             }
@@ -460,6 +482,9 @@ static void console_task(void *arg)
             const emu_machine_t *m = emu_machine();
             float limit = 60;
             sscanf(line + 1, "%f", &limit);
+            if (!(limit >= 0 && limit <= 60)) {
+                limit = 60;
+            }
             if (m->typing == NULL) {
                 emu_console_printf("no typing\n");
                 break;
@@ -510,12 +535,18 @@ static void console_task(void *arg)
     }
 }
 
-void emu_console_start(uint16_t *lcd_fb)
+bool emu_console_start(uint16_t *lcd_fb)
 {
     s_lcd_fb = lcd_fb;
     if (!console_open()) {
         ESP_LOGE(TAG, "console driver install failed");
-        return;
+        return false;
     }
-    xTaskCreatePinnedToCore(console_task, "console", 4096, NULL, 3, NULL, 0);
+    /* Commands may write NVS: keep stack internal, never use PSRAM fallback. */
+    if (xTaskCreatePinnedToCoreWithCaps(console_task, "console", 8192, NULL, 3, NULL, 0,
+                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "console task creation failed (driver retained)");
+        return false;
+    }
+    return true;
 }

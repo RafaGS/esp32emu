@@ -3,6 +3,7 @@
  * setup screen, and the boot sequence (see emu.h).
  */
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,8 +48,10 @@ static volatile bool s_reset_requested;
 static volatile uint32_t s_frames;      /* written by the emulation task only */
 
 /* Pausing the emulation (setup screen, disk changes) */
-static volatile bool s_pause_request;
-static volatile bool s_paused;
+enum { PAUSE_RUN, PAUSE_REQUEST, PAUSE_ACK };
+static _Atomic int s_pause_state;
+#define s_pause_request (s_pause_state != PAUSE_RUN)
+#define s_paused (s_pause_state == PAUSE_ACK)
 static volatile bool s_present_on = true;
 /* The presenter in a round (its rows made, its strips or rows put to the
  * panel) and the console's screen dump holding it off; both read and
@@ -59,9 +62,23 @@ static volatile bool s_present_on = true;
 static volatile bool s_present_busy;
 static volatile int s_present_held;
 static TaskHandle_t s_present_task;     /* woken after each frame (line keys) */
-static bool s_started;                  /* the emulation task runs */
-static volatile bool s_supervising;     /* the supervisor reads the touch (the machine runs) */
+static _Atomic bool s_failed;
+static _Atomic bool s_started;                  /* the emulation task runs */
+static _Atomic bool s_supervising;     /* the supervisor reads the touch (the machine runs) */
 static SemaphoreHandle_t s_pause_lock;
+static _Atomic int s_present_ready;    /* 0 pending, 1 ready, -1 allocation failure */
+#if CONFIG_EMU_SPEAKER
+static _Atomic bool s_audio_active;           /* serialized by startup / pause lock */
+#endif
+#define START_TIMEOUT_MS 5000
+#define PAUSE_TIMEOUT_MS 2000
+
+static void startup_failed(const char *reason)
+{
+    emu_set_message(reason);
+    s_failed = true;
+    ESP_LOGE(TAG, "STARTUP_FAILED: %s; resources retained", reason);
+}
 
 /* Set before restarting the board for a big memory block: start the machine
  * right away afterwards instead of showing the setup screen
@@ -105,6 +122,11 @@ bool emu_started(void)
     return s_started;
 }
 
+bool emu_failed(void)
+{
+    return s_failed;
+}
+
 /* view_width is for 600 lines: as wide in proportion to this panel's height */
 int emu_view_width(void)
 {
@@ -127,15 +149,20 @@ void emu_reboot_into_machine(void)
 
 static void emulation_task(void *arg)
 {
+    while (!s_started) {
+        vTaskDelay(1);
+    }
     int64_t next = esp_timer_get_time();
 
     for (;;) {
         if (s_pause_request) {
-            s_paused = true;
-            while (s_pause_request) {
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-            s_paused = false;
+            do {
+                int expected = PAUSE_REQUEST;
+                atomic_compare_exchange_strong(&s_pause_state, &expected, PAUSE_ACK);
+                if (s_pause_request) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            } while (s_pause_request);
             next = esp_timer_get_time();
         }
         if (s_reset_requested) {
@@ -152,7 +179,7 @@ static void emulation_task(void *arg)
 
 #if CONFIG_EMU_SPEAKER
         /* The speaker's I2S clock sets the pace: stay ~2 frames ahead of it */
-        if (M->audio_pending != NULL) {
+        if (M->audio_pending != NULL && s_audio_active) {
             while (M->audio_pending() > M->audio_hz / 25 && !s_pause_request) {
                 vTaskDelay(1);
             }
@@ -161,7 +188,7 @@ static void emulation_task(void *arg)
 #endif
         emu_screen_t mode = { 0 };
         M->screen_mode(&mode);
-        next += 1000000 / mode.hz;
+        next += 1000000 / (mode.hz > 0 ? mode.hz : 60);
         int64_t now = esp_timer_get_time();
         if (next > now) {
             vTaskDelay(pdMS_TO_TICKS((next - now) / 1000));
@@ -182,22 +209,40 @@ static void emulation_task(void *arg)
  * At most half a second (a round takes ~30 ms; a stuck one shouldn't hang
  * the pause)
  */
-static void present_quiet(void)
+static bool present_quiet(void)
 {
-    for (int i = 0; i < 500 && __atomic_load_n(&s_present_busy, __ATOMIC_SEQ_CST); i++) {
+    const int64_t deadline = esp_timer_get_time() + 500000;
+    while (__atomic_load_n(&s_present_busy, __ATOMIC_SEQ_CST)) {
+        if (esp_timer_get_time() >= deadline) {
+            return false;
+        }
         vTaskDelay(1);
     }
+    return true;
 }
 
-static void pause(void)
+static void resume(void);
+
+static bool pause(void)
 {
     __atomic_store_n(&s_present_on, false, __ATOMIC_SEQ_CST);
-    s_pause_request = true;
-    emudbg_suspend();           /* out of a debugger stop: on to the frame's end */
+    s_pause_state = PAUSE_REQUEST;
+    emudbg_suspend();
+    const int64_t deadline = esp_timer_get_time() + PAUSE_TIMEOUT_MS * 1000LL;
     while (!s_paused) {
+        if (esp_timer_get_time() >= deadline) {
+            ESP_LOGE(TAG, "pause: no emulation ACK");
+            resume();
+            return false;
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    present_quiet();
+    if (!present_quiet()) {
+        ESP_LOGE(TAG, "pause: no presenter ACK");
+        resume();
+        return false;
+    }
+    return true;
 }
 
 /* The console's screen dump: no presenter round while it renders the
@@ -205,31 +250,37 @@ static void pause(void)
  * tasks at once: esp32ami's keeps the last line it drew for the next
  * call). Afterwards the presenter draws everything again
  */
-void emu_present_hold(bool hold)
+bool emu_present_hold(bool hold)
 {
     if (hold) {
         __atomic_add_fetch(&s_present_held, 1, __ATOMIC_SEQ_CST);
-        present_quiet();
+        if (!present_quiet()) {
+            __atomic_sub_fetch(&s_present_held, 1, __ATOMIC_SEQ_CST);
+            return false;
+        }
     } else {
         __atomic_sub_fetch(&s_present_held, 1, __ATOMIC_SEQ_CST);
     }
+    return true;
 }
 
 static void resume(void)
 {
     __atomic_store_n(&s_present_on, true, __ATOMIC_SEQ_CST);
-    s_pause_request = false;
+    s_pause_state = PAUSE_RUN;
     emudbg_resume();
 }
 
 bool emu_paused(void (*fn)(void *arg), void *arg)
 {
     /* The setup screen holds the lock while it's open */
-    if (xSemaphoreTake(s_pause_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
+    if (!s_started || s_pause_lock == NULL || fn == NULL ||
+        xSemaphoreTake(s_pause_lock, pdMS_TO_TICKS(PAUSE_TIMEOUT_MS)) != pdTRUE) {
         return false;
     }
-    if (s_started) {
-        pause();
+    if (!s_started || !pause()) {
+        xSemaphoreGive(s_pause_lock);
+        return false;
     }
     fn(arg);
     if (s_started) {
@@ -248,10 +299,46 @@ static void start_fn(void *arg)
     }
 }
 
+/* Called with CPU, presenter, supervisor and stats excluded. A failed
+ * start may have invalidated the old machine. Never resume it. */
+static void restart_machine(void *arg)
+{
+    bool *ok = arg;
+    *ok = false;
+#if CONFIG_EMU_SPEAKER
+    if (s_audio_active) {
+        if (!speaker_stop()) {
+            s_started = false;
+            startup_failed("restart: audio stop not acknowledged");
+            return;
+        }
+        s_audio_active = false;
+    }
+#endif
+    start_fn(ok);
+    if (!*ok) {
+        s_started = false;
+        s_failed = true;
+        ESP_LOGE(TAG, "restart: machine initialization failed; %s; resources retained", s_message);
+        return;
+    }
+#if CONFIG_EMU_SPEAKER
+    if (M->audio_render) {
+        if (!speaker_start(M->audio_hz, M->audio_render)) {
+            s_started = false;
+            *ok = false;
+            startup_failed("restart: audio start failed");
+            return;
+        }
+        s_audio_active = true;
+    }
+#endif
+}
+
 bool emu_restart(void)
 {
     bool ok = false;
-    return emu_paused(start_fn, &ok) && ok;
+    return emu_paused(restart_machine, &ok) && ok;
 }
 
 typedef struct {
@@ -259,16 +346,12 @@ typedef struct {
     bool taken;
 } offer_t;
 
-/* (as the setup screen's restart: the choices back if it can't start) */
+/* Same fail-closed restart as the console; never retry a partial start. */
 static void offer_fn(void *arg)
 {
     offer_t *o = arg;
     if (disks_offer(o->drive) == NULL) {
         return;
-    }
-    int before[EMU_UI_MAX_CHOICES];
-    for (int i = 0; i < M->choice_count && i < EMU_UI_MAX_CHOICES; i++) {
-        before[i] = M->choices[i].get();
     }
     disks_config()->take_offer(o->drive);
     o->taken = true;
@@ -277,12 +360,11 @@ static void offer_fn(void *arg)
     }
     ESP_LOGI(TAG, "restarting the %s as its disk asks", M->short_name);
     bool ok = false;
-    start_fn(&ok);
+    restart_machine(&ok);
     if (!ok) {
-        for (int i = 0; i < M->choice_count && i < EMU_UI_MAX_CHOICES; i++) {
-            M->choices[i].set(before[i]);
-        }
-        start_fn(&ok);
+        o->taken = false;
+        /* No second initialization of a potentially invalid machine. */
+        ESP_LOGE(TAG, "disk offer restart failed");
     }
 }
 
@@ -321,7 +403,10 @@ static void temperature_task(void *arg)
     temperature_sensor_handle_t tsens = NULL;
     temperature_sensor_config_t tcfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
     if (temperature_sensor_install(&tcfg, &tsens) != ESP_OK) {
-        vTaskDelete(NULL);
+        ESP_LOGW(TAG, "temperature sensor unavailable");
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
     }
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -356,9 +441,13 @@ static void stats_task(void *arg)
     uint32_t last_resyncs = 0;
     for (int tick = 1;; tick++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        disks_poll();
-        if (M->every_second) {
-            M->every_second();
+        /* Do not inspect/persist machine state during restart. */
+        bool inspect = s_started && xSemaphoreTake(s_pause_lock, 0) == pdTRUE;
+        if (inspect && s_started) {
+            disks_poll();
+            if (M->every_second) {
+                M->every_second();
+            }
         }
 
         uint32_t resyncs = lcd_resyncs();
@@ -378,7 +467,7 @@ static void stats_task(void *arg)
             last_idle[core] = idle;
         }
 
-        if (s_started && !s_paused) {
+        if (inspect && s_started && !s_paused) {
             emu_screen_t mode = { 0 };
             M->screen_mode(&mode);
             s_info.fps = (frames - last_frames) * 1e6f / elapsed;
@@ -393,6 +482,9 @@ static void stats_task(void *arg)
         } else {
             s_info.fps = 0;
             s_info.speed = 0;
+        }
+        if (inspect) {
+            xSemaphoreGive(s_pause_lock);
         }
         last_frames = frames;
         last = now;
@@ -648,6 +740,22 @@ static PRESENT_HOT void present_task(void *arg)
     uint8_t *changed = heap_caps_malloc(MAX_SOURCE_LINES, MALLOC_CAP_SPIRAM);
     uint32_t *keys = M->line_key ? heap_caps_calloc(MAX_SOURCE_LINES, sizeof(uint32_t), MALLOC_CAP_SPIRAM)
                                  : NULL;
+    if (!rm.src || !rm.rows[0] || !rm.rows[1] || !out ||
+        !xtaps || !hashes || !changed || (M->line_key && !keys)) {
+        free(rm.src);
+        free(rm.rows[0]);
+        free(rm.rows[1]);
+        free(out);
+        free(xtaps);
+        free(hashes);
+        free(changed);
+        free(keys);
+        s_present_ready = -1;
+        /* The task handle stays valid until a board reset. */
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
     /* Tab5: rows go to the panel through a strip in internal RAM (else into
      * the framebuffer: the MaTouch's own, or the copy lcd_flush() turns);
      * a second one, the PPA turning one while the next is made, once the
@@ -682,6 +790,10 @@ static PRESENT_HOT void present_task(void *arg)
     int vx = 0, vy = 0, vw = 0, vh = 0;     /* the picture on the panel */
     int sx = 0, sw = 0;                     /* the strips' columns: whole LCD_STRIP_COLS */
     bool redraw = true, clear = false;
+    s_present_ready = 1;
+    while (!s_started) {
+        vTaskDelay(1);
+    }
 
     for (;;) {
         __atomic_store_n(&s_present_busy, false, __ATOMIC_SEQ_CST);     /* (out of a round: see present_quiet()) */
@@ -712,7 +824,8 @@ static PRESENT_HOT void present_task(void *arg)
 
         emu_screen_t mode = { 0 };
         M->screen_mode(&mode);
-        if (mode.width > MAX_SOURCE_WIDTH || mode.height > MAX_SOURCE_LINES) {
+        if (mode.width <= 0 || mode.height <= 0 ||
+            mode.width > MAX_SOURCE_WIDTH || mode.height > MAX_SOURCE_LINES) {
             continue;
         }
         if (mode.src_w <= 0 || mode.src_x < 0 || mode.src_x + mode.src_w > mode.width) {
@@ -887,24 +1000,22 @@ static SemaphoreHandle_t s_setup_go, s_setup_done;
 static void setup_while_running(void)
 {
     xSemaphoreTake(s_pause_lock, portMAX_DELAY);
-    pause();
+    if (!s_started || !pause()) {
+        xSemaphoreGive(s_pause_lock);
+        return;
+    }
     emu_ui_result_t r;
     emu_ui_run(s_fb, true, &r);
     if (r.changed) {
         ESP_LOGI(TAG, "restarting the %s with the new settings", M->short_name);
-        if (M->start()) {
-            s_session_start = esp_timer_get_time();
-        } else {
-            /* e.g. that ROM was never flashed: back to the old settings */
-            for (int i = 0; i < M->choice_count && i < EMU_UI_MAX_CHOICES; i++) {
-                M->choices[i].set(r.before[i]);
-            }
-            M->start();
-        }
+        bool ok = false;
+        restart_machine(&ok);
     } else if (r.reset) {
         M->reset();
     }
-    resume();
+    if (s_started) {
+        resume();
+    }
     xSemaphoreGive(s_pause_lock);
 }
 
@@ -1046,8 +1157,19 @@ static void supervisor_task(void *arg)
         int x = 0, y = 0;
         bool pressed = false;
         touch_read(&x, &y, &pressed);
+#if CONFIG_EMU_SETUP_SCREEN
         bool in_zone = x >= SETUP_ZONE_X && y <= SETUP_ZONE_Y;
+#else
+        bool in_zone = false;
+#endif
 
+        if (!s_started || xSemaphoreTake(s_pause_lock, 0) != pdTRUE) {
+            continue;
+        }
+        if (!s_started) {
+            xSemaphoreGive(s_pause_lock);
+            continue;
+        }
         if (M->touchpad != NULL && !s_paused) {
             if (pressed && (forwarding || !in_zone)) {
                 view_t v;
@@ -1074,6 +1196,7 @@ static void supervisor_task(void *arg)
             }
         }
 
+        xSemaphoreGive(s_pause_lock);
 #if CONFIG_EMU_SETUP_SCREEN
         if (!pressed || !in_zone || forwarding) {
             held_since = 0;
@@ -1183,7 +1306,6 @@ static bool make_task(TaskFunction_t fn, const char *name, uint32_t stack, void 
 void emu_run(const emu_machine_t *machine)
 {
     M = machine;
-    s_pause_lock = xSemaphoreCreateMutex();
     /* Set local time rules before initializing the machine,
      * storage and optional network services.
      */
@@ -1191,18 +1313,23 @@ void emu_run(const emu_machine_t *machine)
     tzset();
 
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        err = nvs_flash_init();
-    }
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "NVS init failed: %s; NVS preserved", esp_err_to_name(err));
+        startup_failed("NVS initialization");
+        return;
+    }
+    s_pause_lock = xSemaphoreCreateMutex();
+    if (s_pause_lock == NULL) {
+        startup_failed("pause mutex allocation");
+        return;
     }
 #if CONFIG_EMU_SPEAKER
     speaker_load(CONFIG_EMU_SPEAKER_VOLUME);
 #endif
 
+#if CONFIG_EMU_SETUP_SCREEN
     bool start_now = s_start_after_restart == START_AFTER_RESTART;
+#endif
     s_start_after_restart = 0;
     /* The presenter's first strip before the machine takes internal RAM:
      * its DMA-capable part is what the strip needs, and a machine keeping
@@ -1222,6 +1349,7 @@ void emu_run(const emu_machine_t *machine)
     s_info.sd_card = sd;
 
     if (!sd && sdcard_mount_state() != SDCARD_STATE_UNAVAILABLE) {
+        s_failed = true;
         ESP_LOGE(TAG, "SD lifecycle uncertain; runtime startup stopped");
 
         /*
@@ -1239,8 +1367,12 @@ void emu_run(const emu_machine_t *machine)
         emu_set_drive_info(sd ? "Disk images on the SD card" : "No SD card: no disk images");
     }
     if (sd && M->disks) {
-        disks_init(M->disks);
-        disks_restore();        /* before the machine starts: a disk in the first drive boots */
+        if (disks_init(M->disks)) {
+            disks_restore();
+        } else {
+            ESP_LOGW(TAG, "Disk folder unavailable; no disk restoration");
+            emu_set_drive_info("Disk folder unavailable");
+        }
     }
 
     s_fb = lcd_init();
@@ -1248,9 +1380,18 @@ void emu_run(const emu_machine_t *machine)
         memset(s_fb, 0, BOARD_LCD_H_RES * BOARD_LCD_V_RES * sizeof(uint16_t));
         lcd_flush(0, BOARD_LCD_V_RES);
     }
-    touch_init();
-    emu_console_start(s_fb);
+    if (!emu_console_start(s_fb)) {
+        startup_failed("console initialization");
+        return;
+    }
     log_reset_reason();
+    if (s_fb == NULL) {
+        startup_failed("LCD initialization");
+        return;
+    }
+    if (!touch_init()) {
+        ESP_LOGW(TAG, "GT911 unavailable; serial input only");
+    }
 
 #if CONFIG_EMU_WIFI
     bool net = net_init();     /* before BLE: WiFi needs the larger internal RAM blocks */
@@ -1271,9 +1412,16 @@ void emu_run(const emu_machine_t *machine)
         ble_hid_start(&callbacks);
     }
 #endif
-    xTaskCreatePinnedToCore(stats_task, "stats", 3072, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(temperature_task, "temperature", 2560, NULL, 11,
-                            &s_temperature_task, 1);
+    if (xTaskCreatePinnedToCoreWithCaps(stats_task, "stats", 4096, NULL, 2, NULL, 0,
+                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
+        startup_failed("stats task (PRAM/disk persistence)");
+        return;
+    }
+    if (xTaskCreatePinnedToCore(temperature_task, "temperature", 2560, NULL, 11,
+                                &s_temperature_task, 1) != pdPASS) {
+        s_temperature_task = NULL;
+        ESP_LOGW(TAG, "temperature task unavailable");
+    }
 
 #if CONFIG_EMU_SPEAKER
     if (M->audio_enable) {
@@ -1293,14 +1441,17 @@ void emu_run(const emu_machine_t *machine)
     bool supervisor = s_fb != NULL &&
         xTaskCreatePinnedToCoreWithCaps(supervisor_task, "supervisor", 16384, NULL, SUPERVISOR_PRIO,
                                         NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
-    if (s_fb != NULL && !supervisor) {
-        ESP_LOGE(TAG, "no supervisor task: PSRAM %u free, largest block %u",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    if (!supervisor) {
+        startup_failed("touch supervisor task");
+        return;
     }
 
     /* The setup screen first; again whenever the machine can't start */
+#if CONFIG_EMU_SETUP_SCREEN
     for (bool first = true;; first = false) {
+#else
+    for (;;) {
+#endif
 #if CONFIG_EMU_SETUP_SCREEN
         if (s_fb != NULL && (!start_now || !first)) {
             emu_ui_result_t r;
@@ -1315,6 +1466,8 @@ void emu_run(const emu_machine_t *machine)
             emu_set_message("The machine couldn't start: see the log.");
         }
 #if !CONFIG_EMU_SETUP_SCREEN
+        s_failed = true;
+        ESP_LOGE(TAG, "STARTUP_FAILED: %s", s_message);
         return;
 #endif
         if (s_fb == NULL) {
@@ -1323,25 +1476,43 @@ void emu_run(const emu_machine_t *machine)
     }
     s_session_start = esp_timer_get_time();
 
-    if (s_fb != NULL) {
-        make_task(present_task, "present", 4096, s_fb, 5, &s_present_task, 0);
+    if (!make_task(present_task, "present", 4096, s_fb, 5, &s_present_task, 0)) {
+        startup_failed("presenter task");
+        return;
     }
+    const int64_t deadline = esp_timer_get_time() + START_TIMEOUT_MS * 1000LL;
+    while (s_present_ready == 0 && esp_timer_get_time() < deadline) {
+        vTaskDelay(1);
+    }
+    if (s_present_ready != 1) {
+        startup_failed("presenter allocation or readiness timeout");
+        return;
+    }
+    if (!make_task(emulation_task, "emulation", 8192, NULL, 10, NULL, 1)) {
+        startup_failed("emulation task");
+        return;
+    }
+#if CONFIG_EMU_SETUP_SCREEN
+    s_setup_go = xSemaphoreCreateBinary();
+    s_setup_done = xSemaphoreCreateBinary();
+    if (!s_setup_go || !s_setup_done) {
+        startup_failed("setup synchronization");
+        return;
+    }
+#endif
 #if CONFIG_EMU_SPEAKER
     if (M->audio_render) {
-        speaker_start(M->audio_hz, M->audio_render);
+        if (!speaker_start(M->audio_hz, M->audio_render)) {
+            startup_failed("audio start failed");
+            return;
+        }
+        s_audio_active = true;
     }
 #endif
-    if (!make_task(emulation_task, "emulation", 8192, NULL, 10, NULL, 1)) {
-        emu_set_message("Not enough memory for the emulation's task: see the log.");
-    }
+    /* Both tasks are behind the startup gate until this publication. */
     s_started = true;
-#if CONFIG_EMU_SETUP_SCREEN
-    if (s_fb != NULL) {
-        s_setup_go = xSemaphoreCreateBinary();
-        s_setup_done = xSemaphoreCreateBinary();
-    }
-#endif
     s_supervising = true;
+    ESP_LOGI(TAG, "RUNTIME_STARTED");
 
     ESP_LOGI(TAG, "Free internal: %u bytes, PSRAM: %u bytes",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
