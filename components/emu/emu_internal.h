@@ -34,5 +34,34 @@ void emu_ui_run(uint16_t *fb, bool running, emu_ui_result_t *result);
 void heap_watch_command(const char *arg);
 
 /* console.c, web.c */
-bool emu_console_start(uint16_t *lcd_fb);
+typedef enum {
+    EMU_CONSOLE_START_OK = 0,
+    EMU_CONSOLE_START_DRIVER_ERROR = 2,
+    EMU_CONSOLE_START_TASK_ERROR = 3,
+    EMU_CONSOLE_START_CLEANUP_ERROR = 4,
+} emu_console_start_result_t;
+
+emu_console_start_result_t emu_console_start(uint16_t *lcd_fb);
 void emu_web_start(void);
+
+/* Internal virtual HID interface; task-context only. */
+#include "hid_requester.h"
+
+emu_hid_call_result_t emu_virtual_hid_call(
+    const emu_hid_request_t *request,
+    emu_hid_response_t *response,
+    uint64_t timeout_us
+);
+
+
+
+/* Immutable firmware boot identity; zero means unavailable. */
+uint64_t emu_virtual_hid_boot_id(void);
+
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#include "hid_dispatch.h"
+/* Serialized non-owner console task; resolves publication per line. */
+bool emu_virtual_hid_dispatch_combined(const char *line, size_t length,
+                                      emu_hid_reply_t *reply);
+#endif

@@ -4,6 +4,7 @@
  * the native USB pins (MaTouch). Commands: see emu/console.h.
  */
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,12 +27,75 @@
 #include "emu/speaker.h"
 #include "emu/touch.h"
 #include "emu_internal.h"
+#include "console_framing.h"
+#include "console_policy.h"
+#include "hid_dispatch.h"
+#if CONFIG_EMU_HID_FIRMWARE_IDENTITY
+#include "firmware_identity.h"
+#include "esp_app_desc.h"
+#endif
+
+#if CONFIG_EMU_HID_MANAGED
+#define CONSOLE_MODE EMU_CONSOLE_MODE_MANAGED
+#define CONSOLE_MANAGED true
+#else
+#define CONSOLE_MODE EMU_CONSOLE_MODE_LEGACY
+#define CONSOLE_MANAGED false
+#endif
+
+#if CONFIG_EMU_SPEAKER
+#define CONSOLE_HAS_SPEAKER true
+#else
+#define CONSOLE_HAS_SPEAKER false
+#endif
+
+#if CONFIG_HEAP_TRACING_STANDALONE
+#define CONSOLE_HAS_HEAP true
+#else
+#define CONSOLE_HAS_HEAP false
+#endif
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#else
+static emu_hid_call_result_t console_hid_call(
+    void *context,
+    const emu_hid_request_t *request,
+    emu_hid_response_t *response,
+    uint64_t timeout_us)
+{
+    (void)context;
+    return emu_virtual_hid_call(
+        request, response, timeout_us);
+}
+#endif
 
 #define UART_BAUD       921600
 
 static const char *TAG = "console";
 
-#if CONFIG_EMU_BOARD_WAVESHARE || (CONFIG_EMU_SPEAKER && BOARD_SPEAKER_TAKES_USB)
+typedef enum {
+    CONSOLE_NOT_INITIALIZED,
+    CONSOLE_STARTING,
+    CONSOLE_READY,
+    CONSOLE_FAILED = 4,
+} console_state_t;
+
+static atomic_int s_console_state =
+    CONSOLE_NOT_INITIALIZED;
+
+static console_state_t console_state(void)
+{
+    return atomic_load_explicit(
+        &s_console_state, memory_order_acquire);
+}
+
+static void console_set_state(console_state_t state)
+{
+    atomic_store_explicit(
+        &s_console_state, state, memory_order_release);
+}
+
+#if CONFIG_EMU_SPEAKER && BOARD_SPEAKER_TAKES_USB
 
 /* UART0 (the board's USB-to-UART bridge) */
 static void console_write(const char *data, size_t len)
@@ -39,27 +103,10 @@ static void console_write(const char *data, size_t len)
     uart_write_bytes(UART_NUM_0, data, len);
 }
 
-static bool console_read_line(char *line, size_t size)
+static int console_read_byte(uint8_t *byte)
 {
-    size_t n = 0;
-    bool overflow = false;
-    for (;;) {
-        char c;
-        if (uart_read_bytes(UART_NUM_0, &c, 1, portMAX_DELAY) != 1) {
-            continue;
-        }
-        if (c == '\n') {
-            line[n] = 0;
-            return !overflow;
-        }
-        if (c != '\r') {
-            if (n + 1 < size) {
-                line[n++] = c;
-            } else {
-                overflow = true;  /* discard through newline, never execute fragments */
-            }
-        }
-    }
+    return uart_read_bytes(
+        UART_NUM_0, byte, 1, portMAX_DELAY);
 }
 
 /* ESP logs go to the UART too: the native USB console is gone */
@@ -73,7 +120,7 @@ static int log_vprintf(const char *fmt, va_list args)
     return n;
 }
 
-static bool console_open(void)
+static emu_console_start_result_t console_open(void)
 {
     const uart_config_t cfg = {
         .baud_rate = UART_BAUD,
@@ -88,22 +135,34 @@ static bool console_open(void)
     if (uart_param_config(UART_NUM_0, &cfg) != ESP_OK ||
         uart_set_pin(UART_NUM_0, U0TXD_GPIO_NUM, U0RXD_GPIO_NUM,
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
-        return false;
+        return EMU_CONSOLE_START_DRIVER_ERROR;
     }
     if (uart_driver_install(UART_NUM_0, 1024, 16384, 0, NULL, 0) != ESP_OK &&
         uart_driver_install(UART_NUM_0, 1024, 2048, 0, NULL, 0) != ESP_OK) {
-        return false;
+        return EMU_CONSOLE_START_DRIVER_ERROR;
     }
     esp_log_set_vprintf(log_vprintf);
     ESP_LOGI(TAG, "console on UART0, %d baud", UART_BAUD);
-    return true;
+    return EMU_CONSOLE_START_OK;
 }
 
 #else
 
 /* USB-Serial-JTAG (native USB port) */
+#if CONFIG_EMU_BOARD_WAVESHARE
+#if !CONFIG_ESP_CONSOLE_UART || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
+#error "Waveshare USB commands require UART diagnostics without secondary USB output"
+#endif
+#if !CONFIG_USJ_ENABLE_USB_SERIAL_JTAG
+#error "Waveshare USB commands require USB Serial/JTAG enabled"
+#endif
+#endif
 static void console_write(const char *data, size_t len)
 {
+    if (console_state() != CONSOLE_READY) {
+        return;
+    }
+
     /* Straight to the driver in chunks that fit its TX ring; stdio would
      * drop data whenever the host is slower than 50 ms. Give up if the
      * host stops reading.
@@ -118,27 +177,50 @@ static void console_write(const char *data, size_t len)
     }
 }
 
-static bool console_read_line(char *line, size_t size)
+static int console_read_byte(uint8_t *byte)
 {
-    return fgets(line, size, stdin) != NULL;
+#if CONFIG_EMU_BOARD_WAVESHARE
+    return usb_serial_jtag_read_bytes(
+        byte, 1, portMAX_DELAY);
+#else
+    int c = fgetc(stdin);
+
+    if (c == EOF) {
+        clearerr(stdin);
+        return -1;
+    }
+
+    *byte = (uint8_t)c;
+    return 1;
+#endif
 }
 
-static bool console_open(void)
+static emu_console_start_result_t console_open(void)
 {
     usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     cfg.tx_buffer_size = 4096;
     if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
-        return false;
+        return EMU_CONSOLE_START_DRIVER_ERROR;
     }
+
+#if CONFIG_EMU_BOARD_WAVESHARE
+    /* Keep ESP-IDF diagnostics on UART. USB has a dedicated command reader. */
+    ESP_LOGI(TAG, "console on USB Serial/JTAG (direct RX/TX)");
+#else
     usb_serial_jtag_vfs_use_driver();
     setvbuf(stdin, NULL, _IONBF, 0);
-    return true;
+#endif
+    return EMU_CONSOLE_START_OK;
 }
 
 #endif
 
 void emu_console_printf(const char *fmt, ...)
 {
+    if (console_state() != CONSOLE_READY) {
+        return;
+    }
+
     char buf[256];
     va_list args;
     va_start(args, fmt);
@@ -273,6 +355,40 @@ static void dump_screen(bool lcd)
 }
 
 /* Machine state for debugging */
+#if CONFIG_EMU_HID_FIRMWARE_IDENTITY
+/* Read-only descriptor query; no HID manager/session operation. */
+static bool console_firmware_identity(const char *line, size_t len)
+{
+    uint64_t nonce = 0;
+    emu_id_parse_t result = emu_id_parse(line, len, &nonce);
+    if (result == EMU_ID_NOT_COMMAND) return false;
+    if (result != EMU_ID_OK) {
+        static const char error[] = "EMUID ERROR INVALID\n";
+        console_write(error, sizeof(error) - 1);
+        return true;
+    }
+    const uint64_t boot = emu_virtual_hid_boot_id();
+    const esp_app_desc_t *app = esp_app_get_description();
+    if (boot == 0 || app == NULL) {
+        static const char error[] = "EMUID ERROR NOT_READY\n";
+        console_write(error, sizeof(error) - 1);
+        return true;
+    }
+    const char *end = memchr(app->project_name, 0, sizeof(app->project_name));
+    char reply[EMU_ID_REPLY_MAX + 1];
+    size_t written = end == NULL ? 0 :
+        emu_id_reply(nonce, boot, app->project_name,
+                     (size_t)(end - app->project_name), reply, sizeof(reply));
+    if (written == 0) {
+        static const char error[] = "EMUID ERROR PROJECT\n";
+        console_write(error, sizeof(error) - 1);
+        return true;
+    }
+    console_write(reply, written);
+    return true;
+}
+#endif
+
 static void print_info(void)
 {
     const emu_machine_t *m = emu_machine();
@@ -399,38 +515,111 @@ static void profile(int samples, int core)
     emu_console_printf("EMUPROF END\n");
 }
 
-/* A command is a letter, then a space or nothing. The first line a tool
- * sends after the chip resets can carry the chip's own output: the PC's
- * tty comes back with echo on, and what the chip had queued (its ROM's
- * "ESP-ROM:esp32p4-...") is echoed into its input before the tool sets it
- * raw, glued to the command. emu_console.py sends a newline first so the
- * echo is a line of its own; this drops it (the ROM's "rst:0x17 ..." would
- * otherwise read as r, a reset; "W (1234) ..." log lines as a W command)
- */
-static bool command_line(const char *line)
-{
-    if (!isalpha((unsigned char)line[0]) || (line[1] != '\0' && line[1] != ' ')) {
-        return false;
-    }
-    return !(strchr("IWEDV", line[0]) && line[1] == ' ' && line[2] == '(' && isdigit((unsigned char)line[3]));
-}
-
 static void console_task(void *arg)
 {
-    char line[128];
+    while (console_state() == CONSOLE_STARTING) {
+        vTaskDelay(1);
+    }
+
+    if (console_state() != CONSOLE_READY) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    emu_console_framer_t framer;
+    emu_console_framer_init(&framer);
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#else
+    const emu_hid_dispatch_t dispatch = {
+        .managed = CONSOLE_MANAGED,
+        .boot_id = emu_virtual_hid_boot_id(),
+        .call = console_hid_call,
+        .context = NULL
+    };
+#endif
+
     for (;;) {
-        if (!console_read_line(line, sizeof(line))) {
+        uint8_t byte = 0;
+        int received = console_read_byte(&byte);
+
+        if (received != 1) {
+            /*
+             * A zero-byte read does not prove a discontinuity.
+             * A reported error invalidates the partial frame.
+             */
+            if (received < 0 || received > 1) {
+                emu_console_framer_discard(&framer);
+            }
+
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        line[strcspn(line, "\r\n")] = 0;
-        if (!command_line(line)) {
+
+        emu_console_frame_result_t frame =
+            emu_console_framer_feed(&framer, byte);
+
+        if (frame != EMU_CONSOLE_FRAME_LINE) {
             continue;
         }
-        if (!emu_started() && line[0] != 'i') {
+
+        const char *line = framer.line;
+
+        emu_console_route_t route =
+            emu_console_policy_route(
+                CONSOLE_MODE,
+                emu_started(),
+                CONSOLE_HAS_SPEAKER,
+                CONSOLE_HAS_HEAP,
+                line,
+                framer.length);
+
+        switch (route) {
+        case EMU_CONSOLE_ROUTE_IGNORE:
+            continue;
+
+        case EMU_CONSOLE_ROUTE_HID: {
+#if CONFIG_EMU_HID_FIRMWARE_IDENTITY
+            if (console_firmware_identity(line, framer.length)) continue;
+#endif
+            emu_hid_reply_t reply;
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+            if (emu_virtual_hid_dispatch_combined(
+#else
+            if (emu_hid_dispatch(
+                    &dispatch,
+#endif
+                    line,
+                    framer.length,
+                    &reply)) {
+                console_write(reply.text, reply.length);
+            }
+            continue;
+        }
+
+        case EMU_CONSOLE_ROUTE_BLOCKED:
+            emu_console_printf("EMUERROR command blocked\n");
+            continue;
+
+        case EMU_CONSOLE_ROUTE_NOT_RUNNING:
             emu_console_printf("EMUERROR machine not running\n");
             continue;
+
+        case EMU_CONSOLE_ROUTE_DELEGATE:
+            if (CONSOLE_MODE == EMU_CONSOLE_MODE_LEGACY &&
+                emu_machine()->console_command) {
+                emu_machine()->console_command(line);
+            }
+            continue;
+
+        case EMU_CONSOLE_ROUTE_COMMON:
+            break;
+
+        default:
+            continue;
         }
+
         switch (line[0]) {
         case 's':
             if (emu_started()) {
@@ -527,26 +716,54 @@ static void console_task(void *arg)
         }
 #endif
         default:
-            if (emu_machine()->console_command) {
-                emu_machine()->console_command(line);
-            }
             break;
         }
     }
 }
 
-bool emu_console_start(uint16_t *lcd_fb)
+emu_console_start_result_t emu_console_start(uint16_t *lcd_fb)
 {
+    int expected = CONSOLE_NOT_INITIALIZED;
+
+    if (!atomic_compare_exchange_strong_explicit(
+            &s_console_state, &expected,
+            CONSOLE_STARTING,
+            memory_order_acq_rel,
+            memory_order_acquire)) {
+        ESP_LOGE(TAG, "console startup already attempted");
+        return EMU_CONSOLE_START_DRIVER_ERROR;
+    }
+
     s_lcd_fb = lcd_fb;
-    if (!console_open()) {
-        ESP_LOGE(TAG, "console driver install failed");
-        return false;
+
+    emu_console_start_result_t result = console_open();
+
+    if (result != EMU_CONSOLE_START_OK) {
+        console_set_state(CONSOLE_FAILED);
+
+        ESP_LOGE(TAG, "console open failed: %d", (int)result);
+        return result;
     }
-    /* Commands may write NVS: keep stack internal, never use PSRAM fallback. */
-    if (xTaskCreatePinnedToCoreWithCaps(console_task, "console", 8192, NULL, 3, NULL, 0,
-                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
-        ESP_LOGE(TAG, "console task creation failed (driver retained)");
-        return false;
+
+    /* Commands may write NVS: keep stack internal. */
+    if (xTaskCreatePinnedToCoreWithCaps(
+            console_task, "console", 8192, NULL, 3,
+            NULL, 0,
+            MALLOC_CAP_INTERNAL |
+            MALLOC_CAP_DMA |
+            MALLOC_CAP_8BIT) != pdPASS) {
+
+        console_set_state(CONSOLE_FAILED);
+
+        ESP_LOGE(TAG,
+                 "console task creation failed (driver retained)");
+
+        return EMU_CONSOLE_START_TASK_ERROR;
     }
-    return true;
+
+    console_set_state(CONSOLE_READY);
+
+    ESP_LOGI(TAG, "CONSOLE_READY");
+
+    return EMU_CONSOLE_START_OK;
 }

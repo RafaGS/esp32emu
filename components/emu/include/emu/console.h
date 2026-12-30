@@ -31,8 +31,34 @@
  *                      lowest point: "HEAPGRP <bytes> <count> <size>
  *                      <callers>" lines (tools/heap_decode.py names them)
  *
- * Anything else goes to the machine (emu_machine_t.console_command), e.g.
- * keys and mouse.
+ * Console mode is selected at build time:
+ *
+ * LEGACY:
+ *   Common commands above remain available according to feature and
+ *   machine state. Other commands are delegated to the machine,
+ *   except for the reserved H namespace.
+ *
+ * MANAGED:
+ *   Only i, s, L, r and H commands are admitted.
+ *   Opaque machine commands, including legacy keyboard and mouse,
+ *   are blocked. Managed mouse support is not implemented yet.
+ *
+ * Virtual HID protocol version 1:
+ *   H ?                    report protocol version and console mode
+ *   H B                    begin a managed keyboard session
+ *   H D <token> <usage>    press a HID keyboard usage
+ *   H U <token> <usage>    release a HID keyboard usage
+ *   H P <token>            renew the session lease
+ *   H R <token>            release virtual keys
+ *   H E <token>            end the session
+ *
+ * Token: 32 hexadecimal digits. Usage: two hexadecimal digits.
+ * Session operations are available only in MANAGED mode.
+ * A successful HID response does not guarantee guest delivery.
+ * Boot identity is probabilistic, not authentication.
+ *
+ * Framing: LF or CRLF, maximum 127 payload bytes.
+ * Invalid frames are discarded through the next LF.
  *
  * Screen dumps: "EMUSCREEN <width> <height> <row repeat>", base64 lines of
  * big-endian RGB565, "EMUSCREEN END". Row repeat 2 means the pixels are

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mac3-linux-controller"
+version = "1.2.0rc4"
+description = "Linux controller frontend for ESP32Mac3 (managed USB and legacy)"
+requires-python = ">=3.11"
+dependencies = ["pyserial>=3.5", "Pillow>=10", "python-xlib>=0.33", "pyusb>=1.3.1"]
+
+[project.scripts]
+mac3-controller = "mac3_controller.__main__:main"
+linux-controller = "mac3_controller.managed_usb_combined:run_identity"
+
+[project.optional-dependencies]
+usb = ["pyusb>=1.3.1"]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mac3_controller*"]

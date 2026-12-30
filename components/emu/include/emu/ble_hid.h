@@ -2,6 +2,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "emu/ble_hid_mouse_source.h"
+#include "emu/ble_hid_keyboard_source.h"
 
 /*
  * BLE HID host (NimBLE central): a keyboard and a mouse at the same time.
@@ -18,6 +20,12 @@
 typedef struct {
     void (*key)(uint8_t usage, bool pressed);
     void (*mouse)(int dx, int dy, uint8_t buttons);
+    /* Optional qualified source-aware path. All four callbacks, or none.
+     * Both source-aware paths must be supplied together, without legacy
+     * key/mouse callbacks. Managed raw three-byte mouse reports
+     * are not divided by this driver; the producer bridge owns residuals. */
+    ble_hid_mouse_source_callbacks_t mouse_source;
+    ble_hid_keyboard_source_callbacks_t keyboard_source;
 } ble_hid_callbacks_t;
 
 bool ble_hid_start(const ble_hid_callbacks_t *callbacks);

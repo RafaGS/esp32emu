@@ -1,0 +1,8 @@
+# Explicit opt-in; append after the unmodified board defaults.
+# Not a production board default. BLE/WiFi/setup remain excluded.
+CONFIG_EMU_HID_MANAGED=y
+# CONFIG_EMU_HID_LEGACY is not set
+CONFIG_EMU_HID_USB_ONLY_TRIAL=y
+CONFIG_EMU_HID_GUEST_TOUCH_TRIAL=y
+CONFIG_EMU_HID_FIRMWARE_IDENTITY=y
+# CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE is not set

@@ -5,6 +5,36 @@ config EMU_BOARD_WAVESHARE
 
 menu "Emulator board"
 
+    choice EMU_HID_CONSOLE_MODE
+        prompt "Console HID mode"
+        default EMU_HID_LEGACY
+
+        config EMU_HID_LEGACY
+            bool "Legacy machine console commands"
+
+        config EMU_HID_MANAGED
+            bool "Managed virtual HID protocol"
+
+    endchoice
+
+    # Experimental opt-in exclusively for the USB-only Waveshare bench.
+    # No production or touch/BLE qualification is implied.
+    config EMU_HID_USB_ONLY_TRIAL
+        bool "Experimental USB-only HID bench (no guest touch or BLE)"
+        depends on EMU_BOARD_WAVESHARE && EMU_HID_MANAGED && !EMU_BLE_HID && !EMU_WIFI
+        default n
+
+    config EMU_HID_COMBINED_STAGING
+        bool
+        depends on EMU_HID_MANAGED && EMU_HID_USB_ONLY_TRIAL
+        default y
+
+    # Layered opt-in on the already qualified USB bench, never a production default.
+    config EMU_HID_GUEST_TOUCH_TRIAL
+        bool "Experimental physical GT911 touch with USB HID (no setup or BLE)"
+        depends on EMU_HID_COMBINED_STAGING && EMU_BOARD_WAVESHARE && !EMU_WIFI && !EMU_BLE_HID && !EMU_SETUP_SCREEN
+        default n
+
     config EMU_WIFI
         depends on n
         bool "WiFi"
@@ -106,3 +136,13 @@ menu "Emulator board"
             square: 60% shows as 77 there.
 
 endmenu
+
+
+config EMU_HID_FIRMWARE_IDENTITY
+    bool "Experimental versioned firmware identity query"
+    depends on EMU_HID_MANAGED && EMU_HID_COMBINED_STAGING
+    default n
+    help
+        Enable the read-only H I query in the managed console.
+        Exposes the app project name and the existing HID boot identity.
+        Does not authenticate firmware, change HID admission or enable input.

@@ -26,6 +26,8 @@
 
 #define HID_SVC_UUID16      0x1812
 #define CHR_PROTOCOL_MODE   0x2A4E
+#define CHR_BOOT_MOUSE_INPUT 0x2A33
+#define CHR_BOOT_KEYBOARD_INPUT 0x2A22
 #define BATTERY_SVC_UUID16  0x180F
 #define CHR_BATTERY_LEVEL   0x2A19
 #define APPEARANCE_KEYBOARD 0x03C1
@@ -46,6 +48,11 @@ typedef struct {
     int sub_idx;
     uint16_t protomode_handle;
     uint8_t prev_report[8];         /* last keyboard report, for press/release edges */
+    uint64_t mouse_incarnation,keyboard_incarnation;
+    uint16_t managed_keyboard_handle;
+    bool managed_keyboard_seen,managed_keyboard_ambiguous,managed_keyboard_subscribed;
+    uint16_t managed_mouse_handle;
+    bool managed_mouse_seen,managed_mouse_ambiguous,managed_boot_requested,managed_mouse_subscribed;
     int mouse_rem_x, mouse_rem_y;   /* motion left over from the divider */
     bool pairing;                   /* new device: remember it once bonded */
     char name[32];
@@ -69,6 +76,10 @@ typedef struct {
 } candidate_t;
 
 static hid_conn_t s_conns[MAX_HID_CONNS];
+/* Host-task only, never reset on conn_free or host reset. */
+static uint64_t s_mouse_incarnation[MAX_HID_CONNS];
+static uint64_t s_keyboard_incarnation[MAX_HID_CONNS];
+static bool s_managed_started;
 static uint8_t s_own_addr_type;
 static bool s_synced;
 static bool s_connecting;
@@ -113,6 +124,36 @@ static char s_status[64];
 /* ---- reports -> callbacks --------------------------------------------- */
 
 static ble_hid_callbacks_t s_cb;
+
+static bool managed_mouse(void)
+{
+    return s_cb.mouse_source.connect != NULL;
+}
+static unsigned mouse_source(const hid_conn_t *c)
+{
+    return (unsigned)(c-s_conns)+1u;
+}
+static void mouse_retire(hid_conn_t *c)
+{
+    if(managed_mouse() && c->mouse_incarnation) {
+        uint64_t old=c->mouse_incarnation;
+        c->mouse_incarnation=0;
+        s_cb.mouse_source.disconnect(s_cb.mouse_source.context,mouse_source(c),old);
+    }
+}
+
+static bool managed_keyboard(void)
+{
+    return s_cb.keyboard_source.connect != NULL;
+}
+static void keyboard_retire(hid_conn_t *c)
+{
+    if(managed_keyboard() && c->keyboard_incarnation) {
+        uint64_t old=c->keyboard_incarnation;
+        c->keyboard_incarnation=0;
+        s_cb.keyboard_source.disconnect(s_cb.keyboard_source.context,mouse_source(c),old);
+    }
+}
 
 static bool report_has(const uint8_t *report, uint8_t usage)
 {
@@ -237,11 +278,31 @@ static hid_conn_t *conn_alloc(uint16_t handle, uint8_t kind)
     c->conn_handle = handle;
     c->kind = kind;
     c->battery = -1;
+    if(managed_mouse()) {
+        unsigned source=mouse_source(c);
+        uint64_t *counter=&s_mouse_incarnation[source-1u];
+        if(*counter!=UINT64_MAX) {
+            uint64_t id=++*counter;
+            if(s_cb.mouse_source.connect(s_cb.mouse_source.context,source,id))
+                c->mouse_incarnation=id;
+        }
+    }
+    if(managed_keyboard()) {
+        unsigned source=mouse_source(c);
+        uint64_t *counter=&s_keyboard_incarnation[source-1u];
+        if(*counter!=UINT64_MAX) {
+            uint64_t id=++*counter;
+            if(s_cb.keyboard_source.connect(s_cb.keyboard_source.context,source,id))
+                c->keyboard_incarnation=id;
+        }
+    }
     return c;
 }
 
 static void conn_free(hid_conn_t *c)
 {
+    mouse_retire(c);
+    keyboard_retire(c);
     memset(c, 0, sizeof(*c));
     c->conn_handle = BLE_HS_CONN_HANDLE_NONE;
 }
@@ -416,6 +477,13 @@ static int on_subscribe(uint16_t conn_handle, const struct ble_gatt_error *error
                         struct ble_gatt_attr *attr, void *arg)
 {
     hid_conn_t *c = arg;
+    if(managed_mouse() && c->conn_handle!=conn_handle) return 0;
+    if(managed_mouse() && error->status==0 && c->sub_idx>=0 && c->sub_idx<c->notif_count &&
+       c->notif_handles[c->sub_idx]==c->managed_mouse_handle)
+        c->managed_mouse_subscribed=true;
+    if(managed_keyboard() && error->status==0 && c->sub_idx>=0 && c->sub_idx<c->notif_count &&
+       c->notif_handles[c->sub_idx]==c->managed_keyboard_handle)
+        c->managed_keyboard_subscribed=true;
     if (error->status != 0) {
         ESP_LOGW(TAG, "CCCD write %d failed: status=%d", c->sub_idx, error->status);
     }
@@ -449,6 +517,7 @@ static void request_boot_protocol(hid_conn_t *c)
     if (c->protomode_handle != 0) {
         uint8_t boot = 0x00;
         int rc = ble_gattc_write_no_rsp_flat(c->conn_handle, c->protomode_handle, &boot, 1);
+        if(managed_mouse() && rc==0) c->managed_boot_requested=true;
         if (rc != 0) {
             ESP_LOGW(TAG, "protocol mode write rc=%d", rc);
         }
@@ -461,7 +530,32 @@ static int on_chr(uint16_t conn_handle, const struct ble_gatt_error *error,
                   const struct ble_gatt_chr *chr, void *arg)
 {
     hid_conn_t *c = arg;
+    if(managed_mouse() && c->conn_handle!=conn_handle) return 0;
     if (error->status == 0 && chr != NULL) {
+        if(managed_mouse() && chr->uuid.u.type==BLE_UUID_TYPE_16 &&
+           ble_uuid_u16(&chr->uuid.u)==CHR_BOOT_MOUSE_INPUT) {
+            if(c->managed_mouse_seen) {
+                c->managed_mouse_ambiguous=true;
+                c->managed_mouse_handle=0;
+                mouse_retire(c);
+            } else {
+                c->managed_mouse_seen=true;
+                if(chr->properties & BLE_GATT_CHR_PROP_NOTIFY)
+                    c->managed_mouse_handle=chr->val_handle;
+            }
+        }
+        if(managed_keyboard() && chr->uuid.u.type==BLE_UUID_TYPE_16 &&
+           ble_uuid_u16(&chr->uuid.u)==CHR_BOOT_KEYBOARD_INPUT) {
+            if(c->managed_keyboard_seen) {
+                c->managed_keyboard_ambiguous=true;
+                c->managed_keyboard_handle=0;
+                keyboard_retire(c);
+            } else {
+                c->managed_keyboard_seen=true;
+                if(chr->properties & BLE_GATT_CHR_PROP_NOTIFY)
+                    c->managed_keyboard_handle=chr->val_handle;
+            }
+        }
         if (chr->uuid.u.type == BLE_UUID_TYPE_16 &&
             ble_uuid_u16(&chr->uuid.u) == CHR_PROTOCOL_MODE) {
             c->protomode_handle = chr->val_handle;
@@ -545,9 +639,9 @@ static void decode_mouse(hid_conn_t *c, const uint8_t *report, int len)
 
 static void decode_report(hid_conn_t *c, const uint8_t *report, int len)
 {
-    if (len == 8) {
+    if (!managed_keyboard() && len == 8) {
         decode_keyboard(c, report);
-    } else if (len == 3 || len == 4) {
+    } else if (!managed_mouse() && (len == 3 || len == 4)) {
         decode_mouse(c, report, len);
     }
 }
@@ -672,6 +766,42 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
             return 0;
         }
+        /* Managed input is qualified by characteristic identity, never
+         * length alone. Acquire before copying the packet; do not restamp. */
+        if(managed_mouse() && c->managed_mouse_handle &&
+           event->notify_rx.attr_handle==c->managed_mouse_handle) {
+            if(!c->mouse_incarnation || c->managed_mouse_ambiguous ||
+               !c->managed_boot_requested || !c->managed_mouse_subscribed) return 0;
+            ble_hid_mouse_ticket_t ticket;
+            if(s_cb.mouse_source.acquire(s_cb.mouse_source.context,mouse_source(c),
+                                         c->mouse_incarnation,&ticket)) {
+                if(len==3 && os_mbuf_copydata(event->notify_rx.om,0,3,buf)==0) {
+                    if(s_cb.mouse_source.report(s_cb.mouse_source.context,&ticket,buf,3))
+                        note_kind(c,HID_KIND_MOUSE);
+                } else {
+                    (void)s_cb.mouse_source.report(s_cb.mouse_source.context,&ticket,NULL,0);
+                }
+            }
+            return 0;
+        }
+        if(managed_keyboard() && c->managed_keyboard_handle &&
+           event->notify_rx.attr_handle==c->managed_keyboard_handle) {
+            if(!c->keyboard_incarnation || c->managed_keyboard_ambiguous ||
+               !c->managed_boot_requested || !c->managed_keyboard_subscribed) return 0;
+            ble_hid_keyboard_ticket_t ticket;
+            if(s_cb.keyboard_source.acquire(s_cb.keyboard_source.context,mouse_source(c),
+                                            c->keyboard_incarnation,&ticket)) {
+                if(len==8 && os_mbuf_copydata(event->notify_rx.om,0,8,buf)==0) {
+                    if(s_cb.keyboard_source.report(s_cb.keyboard_source.context,&ticket,buf,8))
+                        note_kind(c,HID_KIND_KEYBOARD);
+                } else {
+                    (void)s_cb.keyboard_source.report(s_cb.keyboard_source.context,&ticket,NULL,0);
+                }
+            }
+            return 0;
+        }
+        /* No length-based or direct callback fallback in combined mode. */
+        if(managed_keyboard()) return 0;
         if (len > (int)sizeof(buf)) {
             len = sizeof(buf);
         }
@@ -686,9 +816,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "%s disconnected (reason %d)", c ? c->name : "device",
                  event->disconnect.reason);
         if (c != NULL) {
-            if (c->kind == HID_KIND_KEYBOARD) {
+            if (!managed_keyboard() && c->kind == HID_KIND_KEYBOARD) {
                 release_all_keys(c);
-            } else if (c->kind == HID_KIND_MOUSE && s_cb.mouse) {
+            } else if (!managed_mouse() && c->kind == HID_KIND_MOUSE && s_cb.mouse) {
                 s_cb.mouse(0, 0, 0);
             }
             conn_free(c);
@@ -719,6 +849,12 @@ static void on_sync(void)
 static void on_reset(int reason)
 {
     s_synced = false;
+    if(managed_mouse()) {
+        for(unsigned i=0;i<MAX_HID_CONNS;i++) {
+            mouse_retire(&s_conns[i]);
+            keyboard_retire(&s_conns[i]);
+        }
+    }
     ESP_LOGW(TAG, "BLE host reset: reason=%d", reason);
 }
 
@@ -733,6 +869,17 @@ extern void ble_store_config_init(void);
 
 bool ble_hid_start(const ble_hid_callbacks_t *callbacks)
 {
+    if(!callbacks || s_managed_started) return false;
+    const ble_hid_mouse_source_callbacks_t *m=&callbacks->mouse_source;
+    bool any=m->connect||m->acquire||m->report||m->disconnect;
+    const ble_hid_keyboard_source_callbacks_t *k=&callbacks->keyboard_source;
+    bool key_any=k->connect||k->acquire||k->report||k->disconnect;
+    /* Managed mode is indivisible: no direct input callbacks, both
+     * source-aware interfaces complete. Legacy keeps both direct paths. */
+    if((any||key_any) && (!m->connect||!m->acquire||!m->report||!m->disconnect||
+                         !k->connect||!k->acquire||!k->report||!k->disconnect||
+                         callbacks->mouse||callbacks->key))
+        return false;
     s_cb = *callbacks;
     for (int i = 0; i < MAX_HID_CONNS; i++) {
         s_conns[i].conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -768,6 +915,7 @@ bool ble_hid_start(const ble_hid_callbacks_t *callbacks)
     ble_svc_gap_device_name_set("esp32emu");
 #endif
 
+    if(managed_mouse()) s_managed_started=true;
     nimble_port_freertos_init(host_task);
     ESP_LOGI(TAG, "BLE HID host started, %d paired device(s)", s_known_count);
     return true;

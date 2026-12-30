@@ -31,3 +31,10 @@ CONFIG_EMU_SPEAKER=y
 # CONFIG_BT_ENABLED is not set
 # lcd_waveshare.c draws through one framebuffer: the BSP's default of 3 would hold 4 MB of PSRAM for nothing
 CONFIG_BSP_LCD_DPI_BUFFER_NUMS=1
+
+# Dedicated emulator command channel over USB Serial/JTAG.
+# Keep the consumer's UART primary console for ESP-IDF diagnostics.
+# Do not mirror diagnostic output into the USB command protocol.
+CONFIG_USJ_ENABLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set

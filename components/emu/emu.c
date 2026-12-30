@@ -26,6 +26,14 @@
 #include "emu/sdcard.h"
 #include "emu/speaker.h"
 #include "emu/touch.h"
+#if CONFIG_EMU_HID_GUEST_TOUCH_TRIAL
+#include "touch_gt911_trial.h"
+#include "hid_touch_route.h"
+#include "hid_touch_acquisition.h"
+#if !CONFIG_EMU_HID_COMBINED_STAGING || !CONFIG_EMU_HID_USB_ONLY_TRIAL || !CONFIG_EMU_BOARD_WAVESHARE || !CONFIG_EMU_HID_MANAGED || CONFIG_EMU_SETUP_SCREEN || CONFIG_EMU_WIFI || CONFIG_EMU_BLE_HID || CONFIG_BT_ENABLED || CONFIG_ESP_WIFI_ENABLED
+#error "Guest touch bench requires managed Waveshare USB-only base, without setup/WiFi/BLE"
+#endif
+#endif
 #include "emu_internal.h"
 #include "emudbg.h"
 
@@ -39,12 +47,13 @@
 #define SETUP_ZONE_Y    (BOARD_LCD_V_RES * 100 / 600)
 #define SETUP_HOLD_MS   2000
 #define TOUCH_POLL_MS   20
+#define TOUCHPAD_SLOP       (BOARD_LCD_V_RES / 90)
 
 static const char *TAG = "emu";
 
 static const emu_machine_t *M;
 static uint16_t *s_strip0;              /* the presenter's first strip, kept from power-on */
-static volatile bool s_reset_requested;
+static _Atomic bool s_reset_requested;
 static volatile uint32_t s_frames;      /* written by the emulation task only */
 
 /* Pausing the emulation (setup screen, disk changes) */
@@ -136,7 +145,11 @@ int emu_view_width(void)
 
 void emu_request_reset(void)
 {
-    s_reset_requested = true;
+    atomic_store_explicit(
+        &s_reset_requested,
+        true,
+        memory_order_release
+    );
 }
 
 void emu_reboot_into_machine(void)
@@ -145,18 +158,337 @@ void emu_reboot_into_machine(void)
     esp_restart();
 }
 
+#include "hid_runtime.h"
+#include "hid_boot_identity.h"
+#include "esp_random.h"
+
+static emu_hid_boot_identity_t s_hid_boot_identity =
+    EMU_HID_BOOT_IDENTITY_INITIALIZER;
+
+#if CONFIG_EMU_HID_MANAGED
+static bool virtual_hid_boot_provider(
+    void *context, uint64_t *value)
+{
+    (void)context;
+    esp_fill_random(value, sizeof(*value));
+    return true;
+}
+#endif
+
+uint64_t emu_virtual_hid_boot_id(void)
+{
+    return emu_hid_boot_identity_get(
+        &s_hid_boot_identity);
+}
+
+#include "hid_requester.h"
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#include "hid_bundle.h"
+#if CONFIG_EMU_BLE_HID
+#include "hid_ble_keyboard_bridge.h"
+#include "hid_ble_mouse_bridge.h"
+#endif
+#if !CONFIG_EMU_HID_MANAGED
+#error "Combined HID requires managed console mode"
+#endif
+static emu_hid_bundle_t s_combined_hid=EMU_HID_BUNDLE_INITIALIZER;
+#define s_virtual_hid (s_combined_hid.runtime)
+#else
+static emu_hid_runtime_t s_virtual_hid;
+
+static emu_hid_requester_t s_hid_requester =
+    EMU_HID_REQUESTER_INITIALIZER;
+#endif
+
+static TaskHandle_t s_hid_owner;
+
+static uint64_t virtual_hid_clock(void *context)
+{
+    (void)context;
+    return (uint64_t)esp_timer_get_time();
+}
+
+static void virtual_hid_wait(void *context)
+{
+    (void)context;
+    vTaskDelay(1);
+}
+
+emu_hid_call_result_t emu_virtual_hid_call(
+    const emu_hid_request_t *request,
+    emu_hid_response_t *response,
+    uint64_t timeout_us
+)
+{
+    /*
+     * Task-context only. Never call from an ISR,
+     * from the emulation owner, or while holding
+     * a lock required by the emulation owner.
+     */
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    emu_hid_requester_t *requester=emu_hid_bundle_requester(&s_combined_hid);
+    if (!requester) return EMU_HID_CALL_NOT_READY;
+#else
+    if (atomic_load_explicit(
+        &s_hid_requester.ready,
+        memory_order_acquire
+    ) == 0u) {
+        return EMU_HID_CALL_NOT_READY;
+    }
+#endif
+
+    if (xTaskGetCurrentTaskHandle() == s_hid_owner) {
+        return EMU_HID_CALL_INVALID;
+    }
+
+    return emu_hid_requester_call(
+#if CONFIG_EMU_HID_COMBINED_STAGING
+        requester,
+#else
+        &s_hid_requester,
+#endif
+        request,
+        response,
+        timeout_us
+    );
+}
+
+static void virtual_hid_emit(
+    void *context,
+    uint8_t usage,
+    bool pressed
+)
+{
+    (void)context;
+
+    if (M->hid_key != NULL) {
+        M->hid_key(usage, pressed);
+    }
+}
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+/* START COMBINED HID STARTUP CANDIDATE */
+static _Atomic bool s_combined_commit;
+static bool s_combined_terminal; /* owner only */
+
+/* Admission is limited to this explicitly opted-in bench configuration.
+ * The callback check is necessary, not general platform qualification.
+ * No physical guest touch, BLE or WiFi may be enabled in the trial. */
+static bool combined_hid_platform_qualified(void)
+{
+#if CONFIG_EMU_HID_USB_ONLY_TRIAL && CONFIG_EMU_BOARD_WAVESHARE && CONFIG_EMU_HID_MANAGED && CONFIG_USJ_ENABLE_USB_SERIAL_JTAG && !CONFIG_EMU_BLE_HID && !CONFIG_EMU_WIFI && !CONFIG_BT_ENABLED && !CONFIG_ESP_WIFI_ENABLED
+    return M != NULL && M->hid_key != NULL && M->hid_mouse != NULL;
+#else
+    return false;
+#endif
+}
+
+static emu_mouse_emit_result_t virtual_hid_mouse_emit(void *context,int dx,int dy,uint8_t buttons)
+{
+    (void)context;
+    if (!M->hid_mouse) return EMU_MOUSE_EMIT_UNCERTAIN;
+    M->hid_mouse(dx,dy,buttons);
+    return EMU_MOUSE_EMIT_RETURNED; /* callback returned, not guest ACK */
+}
+
+/* START COMBINED BLE PRODUCER WIRING */
+#if CONFIG_EMU_BLE_HID
+static emu_ble_keyboard_bridge_t s_combined_ble_keyboard;
+static emu_ble_mouse_bridge_t s_combined_ble_mouse;
+#endif
+static bool combined_hid_prepare_producers(void *context,emu_hid_physical_t *keys,emu_mouse_ingress_t *mouse)
+{
+    (void)context;
+#if CONFIG_EMU_BLE_HID
+    return emu_ble_keyboard_bridge_init(&s_combined_ble_keyboard,keys) &&
+           emu_ble_mouse_bridge_init(&s_combined_ble_mouse,mouse,CONFIG_EMU_MOUSE_DIVIDER);
+#else
+    (void)keys;(void)mouse;
+    return true;
+#endif
+}
+static bool combined_hid_start_physical(void)
+{
+    /* Main task only, after owner publication and before guest admission. */
+    if (s_failed || !emu_hid_bundle_requester(&s_combined_hid)) return false;
+#if CONFIG_EMU_BLE_HID
+    const ble_hid_callbacks_t cb={
+        .key=NULL,.mouse=NULL,
+        .keyboard_source=emu_ble_keyboard_bridge_callbacks(&s_combined_ble_keyboard),
+        .mouse_source=emu_ble_mouse_bridge_callbacks(&s_combined_ble_mouse)
+    };
+    return ble_hid_start(&cb); /* copies callback vector; no fallback */
+#else
+    return true;
+#endif
+}
+/* END COMBINED BLE PRODUCER WIRING */
+
+static bool combined_hid_owner_prepare(bool qualified)
+{
+    const emu_hid_bundle_config_t cfg={
+        .boot_id=emu_virtual_hid_boot_id(), .qualified=qualified,
+        .key_emit=M->hid_key?virtual_hid_emit:NULL,
+        .mouse_emit=M->hid_mouse?virtual_hid_mouse_emit:NULL,
+        .clock=virtual_hid_clock,.wait=virtual_hid_wait,
+#if CONFIG_EMU_HID_GUEST_TOUCH_TRIAL
+        .touch_slop=M->touchpad?TOUCHPAD_SLOP:0,
+#else
+        .touch_slop=0, /* No physical touch producer outside this bench. */
+#endif
+        .prepare_producers=combined_hid_prepare_producers,
+    };
+    return emu_hid_bundle_prepare(&s_combined_hid,&cfg);
+}
+
+static bool combined_hid_owner_publish_after_commit(void)
+{
+    /* Owner waits, main task decides after its remaining startup work. */
+    while (!s_failed && !atomic_load_explicit(&s_combined_commit,memory_order_acquire))
+        vTaskDelay(1);
+    if (s_failed) {
+        (void)emu_hid_bundle_abort_prepared(&s_combined_hid);
+        return false;
+    }
+    if (!emu_hid_bundle_publish(&s_combined_hid)) return false;
+    /* A timeout may race publication after commit. Storage remains retained,
+     * but no physical admission or guest start on that failing boot. */
+    if (s_failed) {
+        emu_hid_runtime_shutdown(&s_combined_hid.runtime);
+        s_combined_terminal=true;
+        return false;
+    }
+    return true;
+}
+
+static bool combined_hid_wait_state(emu_hid_bundle_state_t target)
+{
+    const int64_t deadline=esp_timer_get_time()+START_TIMEOUT_MS*1000LL;
+    while (!s_failed) {
+        emu_hid_bundle_state_t state=emu_hid_bundle_state(&s_combined_hid);
+        if (state==target) return true;
+        if (state==EMU_HID_BUNDLE_FAILED || esp_timer_get_time()>=deadline) break;
+        vTaskDelay(1);
+    }
+    return false;
+}
+
+static bool combined_hid_commit_startup(void)
+{
+    if (!combined_hid_wait_state(EMU_HID_BUNDLE_PREPARED)) return false;
+    atomic_store_explicit(&s_combined_commit,true,memory_order_release);
+    return combined_hid_wait_state(EMU_HID_BUNDLE_PUBLISHED);
+}
+
+static void combined_hid_owner_observe_failure(void)
+{
+    /* Called only on owner, after successful publication. Never free or
+     * republish storage. Service closed mailbox to allow caller recovery. */
+    if (s_failed && !s_combined_terminal) {
+        emu_hid_runtime_shutdown(&s_combined_hid.runtime);
+        s_combined_terminal=true;
+    }
+}
+/* END COMBINED HID STARTUP CANDIDATE */
+/* START COMBINED CONSOLE DISPATCH */
+/* Serialized console task only. The acquire getter is evaluated for
+ * every line: console startup can precede bundle publication. */
+bool emu_virtual_hid_dispatch_combined(const char *line, size_t length,
+                                      emu_hid_reply_t *reply)
+{
+    if (!reply) return false;
+    *reply=(emu_hid_reply_t){0};
+    emu_hid_requester_t *requester=emu_hid_bundle_requester(&s_combined_hid);
+    /* Owner identity is immutable after publication. Never wait on self. */
+    if (requester && xTaskGetCurrentTaskHandle()==s_hid_owner) return false;
+    const emu_hid_combined_dispatch_t dispatch={
+        .managed=true,
+        .boot_id=emu_virtual_hid_boot_id(),
+        .mouse_qualified=combined_hid_platform_qualified(),
+        .requester=requester
+    };
+    return emu_hid_dispatch_combined(&dispatch,line,length,reply);
+}
+/* END COMBINED CONSOLE DISPATCH */
+#endif
+
+static void virtual_hid_enter(void)
+{
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    combined_hid_owner_observe_failure();
+    if (s_combined_terminal) return;
+#endif
+    if (M->hid_key != NULL) {
+        emu_hid_runtime_enter(&s_virtual_hid);
+    }
+}
+
+static void virtual_hid_service(void)
+{
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    combined_hid_owner_observe_failure();
+#endif
+    emu_hid_runtime_service(
+        &s_virtual_hid,
+        (uint64_t)esp_timer_get_time()
+    );
+}
+
 /* ---- The emulation task (core 1) ---- */
 
 static void emulation_task(void *arg)
 {
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    s_hid_owner=xTaskGetCurrentTaskHandle();
+    if (!combined_hid_owner_prepare(combined_hid_platform_qualified())) {
+        s_failed=true;
+        ESP_LOGE(TAG, "combined HID preparation failed; resources retained");
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (!combined_hid_owner_publish_after_commit()) {
+        /* Main may already have reported a startup failure. */
+        s_failed=true;
+        if (emu_hid_bundle_state(&s_combined_hid)==EMU_HID_BUNDLE_PUBLISHED) {
+            for (;;) {
+                virtual_hid_service();
+                vTaskDelay(1);
+            }
+        }
+        for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#else
+    emu_hid_runtime_init(
+        &s_virtual_hid,
+        virtual_hid_emit,
+        NULL
+    );
+
+    s_hid_owner = xTaskGetCurrentTaskHandle();
+
+    emu_hid_requester_publish(
+        &s_hid_requester,
+        &s_virtual_hid.adapter,
+        virtual_hid_clock,
+        virtual_hid_wait,
+        NULL
+    );
+#endif
+
     while (!s_started) {
+        virtual_hid_service();
         vTaskDelay(1);
     }
     int64_t next = esp_timer_get_time();
 
     for (;;) {
         if (s_pause_request) {
+            emu_hid_runtime_leave(&s_virtual_hid);
+
             do {
+                virtual_hid_service();
+
                 int expected = PAUSE_REQUEST;
                 atomic_compare_exchange_strong(&s_pause_state, &expected, PAUSE_ACK);
                 if (s_pause_request) {
@@ -165,11 +497,27 @@ static void emulation_task(void *arg)
             } while (s_pause_request);
             next = esp_timer_get_time();
         }
-        if (s_reset_requested) {
-            s_reset_requested = false;
+        if (!s_started) {
+            emu_hid_runtime_leave(&s_virtual_hid);
+            virtual_hid_service();
+            vTaskDelay(1);
+            continue;
+        }
+
+        if (atomic_exchange_explicit(
+            &s_reset_requested,
+            false,
+            memory_order_acq_rel
+        )) {
+            emu_hid_runtime_leave(&s_virtual_hid);
+
             M->reset();
             emudbg_rearm();
         }
+
+        virtual_hid_enter();
+        virtual_hid_service();
+
         M->run_frame();
         s_frames++;
         emudbg_frame_end();
@@ -180,7 +528,13 @@ static void emulation_task(void *arg)
 #if CONFIG_EMU_SPEAKER
         /* The speaker's I2S clock sets the pace: stay ~2 frames ahead of it */
         if (M->audio_pending != NULL && s_audio_active) {
-            while (M->audio_pending() > M->audio_hz / 25 && !s_pause_request) {
+            while (M->audio_pending() > M->audio_hz / 25 &&
+                   !s_pause_request &&
+                   !atomic_load_explicit(
+                       &s_reset_requested,
+                       memory_order_acquire
+                   )) {
+                virtual_hid_service();
                 vTaskDelay(1);
             }
             continue;
@@ -1078,7 +1432,26 @@ static void picture_view(view_t *v)
  * tap drags with it, holding still for TOUCHPAD_RIGHT_MS holds the right
  * one down until the finger lifts (menus). From esp32ami's.
  */
-#define TOUCHPAD_SLOP       (BOARD_LCD_V_RES / 90)
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#if CONFIG_EMU_HID_GUEST_TOUCH_TRIAL
+static bool s_combined_touch_available; /* main writes before s_supervising */
+static emu_touch_acq_t s_touch_acq=EMU_TOUCH_ACQ_INITIALIZER;
+static TaskHandle_t s_touch_acq_task;
+static void touch_acquisition_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        /* Only the worker may block on the bus. Notification is a wakeup,
+         * not a request payload or a publication fence for the sample. */
+        (void)ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(emu_touch_acq_worker_claim(&s_touch_acq)){
+            touch_sample_t sample=touch_gt911_trial_poll();
+            (void)emu_touch_acq_worker_complete(&s_touch_acq,sample);
+        }
+    }
+}
+#endif
+#else
 #define TOUCHPAD_CLICK_MS   60
 #define TOUCHPAD_AGAIN_MS   300
 #define TOUCHPAD_RIGHT_MS   500
@@ -1139,12 +1512,70 @@ static void touchpad(int x, int y, bool pressed, const view_t *v)
     }
 }
 
+#endif
+
 /* Touches: a long press in the top-right corner opens the setup screen;
  * on the picture (anywhere for a touchpad) they go to the machine if it
  * wants them
  */
 static void supervisor_task(void *arg)
 {
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#if CONFIG_EMU_HID_GUEST_TOUCH_TRIAL
+    emu_touch_route_t route=EMU_TOUCH_ROUTE_INITIALIZER;
+    while (!s_supervising) vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+    emu_touchpad_bridge_t *bridge=emu_hid_bundle_touchpad(&s_combined_hid);
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+        bool locked=s_combined_touch_available&&s_touch_acq_task&&bridge&&
+            s_started&&!s_failed&&xSemaphoreTake(s_pause_lock,0)==pdTRUE;
+        emu_mouse_ingress_token_t current;
+        bool eligible=locked&&s_started&&!s_failed&&!s_pause_request&&
+            emu_touchpad_bridge_capture(bridge,&current);
+        uint64_t now=(uint64_t)esp_timer_get_time();
+        emu_touch_acq_reply_t completed={0};
+        emu_touch_acq_result_t ar=emu_touch_acq_poll(&s_touch_acq,
+            eligible?&current:NULL,now,TOUCH_GT911_TRIAL_READ_BUDGET_US,&completed);
+        /* Pending or idle worker: tick timers, never synthesize UP/DOWN.
+         * Expired work stays retired until its original completion is drained. */
+        touch_sample_t sample={.kind=TOUCH_SAMPLE_NO_DATA};
+        const emu_mouse_ingress_token_t *ticket=eligible?&current:NULL;
+        if(ar==EMU_TOUCH_ACQ_SAMPLE){
+            sample=completed.sample;ticket=&completed.ticket;
+        }else if(ar==EMU_TOUCH_ACQ_LOST){
+            sample.kind=TOUCH_SAMPLE_FAULT;ticket=NULL;
+        }
+        emu_touchpad_view_t mapped={0};
+        if(eligible&&sample.kind==TOUCH_SAMPLE_DOWN){
+            view_t v;picture_view(&v);
+            mapped=(emu_touchpad_view_t){v.w,v.h,v.src_w,v.height};
+        }
+        now=(uint64_t)esp_timer_get_time();
+        if(ar==EMU_TOUCH_ACQ_SAMPLE&&
+           (now<completed.requested_us||now-completed.requested_us>=TOUCH_GT911_TRIAL_READ_BUDGET_US))
+            sample.kind=TOUCH_SAMPLE_FAULT;
+        eligible=eligible&&ticket&&s_started&&!s_failed&&!s_pause_request&&
+            ticket->epoch==emu_hid_physical_epoch(&s_combined_hid.runtime.physical);
+        (void)emu_touch_route_poll(&route,bridge,ticket,now,eligible,sample.kind,
+            sample.track_id,false,sample.x,sample.y,
+            sample.kind==TOUCH_SAMPLE_DOWN?&mapped:NULL,
+            EMU_TOUCH_FRESHNESS_TRIAL_US,SETUP_HOLD_MS*UINT64_C(1000));
+        /* Capture a NEW token only for a NEW acquisition, never for a reply.
+         * If the slot is still outstanding, request refuses it. */
+        if(locked&&s_started&&!s_failed&&!s_pause_request&&
+           emu_touchpad_bridge_capture(bridge,&current)&&
+           emu_touch_acq_request(&s_touch_acq,current,(uint64_t)esp_timer_get_time())){
+            xTaskNotifyGive(s_touch_acq_task);
+        }
+        if(locked)xSemaphoreGive(s_pause_lock);
+    }
+#else
+    /* USB bench: neither the legacy reader nor the strict reader admits
+     * contacts to the guest. Keep the existing supervisor task lifecycle. */
+    while (!s_supervising) vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+    for (;;) vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+#endif
+#else
     int64_t held_since = 0;
     bool forwarding = false;
     int last_x = 0, last_y = 0;
@@ -1216,6 +1647,7 @@ static void supervisor_task(void *arg)
         }
 #endif
     }
+#endif
 }
 
 /* ---- Boot ---- */
@@ -1250,6 +1682,9 @@ static void log_reset_reason(void)
     ESP_LOGI(TAG, "reset reason: %s (%u)", emu_reset_reason(), (unsigned)esp_reset_reason());
 }
 
+#if CONFIG_EMU_HID_COMBINED_STAGING
+/* No direct keyboard or relative mouse callbacks from NimBLE. */
+#else
 static void hid_key(uint8_t usage, bool pressed)
 {
     if (M->hid_key) {
@@ -1263,6 +1698,7 @@ static void hid_mouse(int dx, int dy, uint8_t buttons)
         M->hid_mouse(dx, dy, buttons);
     }
 }
+#endif
 
 /* A task with its stack in internal RAM, else in PSRAM: a machine that took
  * most of the internal RAM (esp32sgi's CPU caches, 2026-12-05: 3 KB left at
@@ -1306,6 +1742,24 @@ static bool make_task(TaskFunction_t fn, const char *name, uint32_t stack, void 
 void emu_run(const emu_machine_t *machine)
 {
     M = machine;
+
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    if (!combined_hid_platform_qualified()) {
+        startup_failed("combined HID platform not qualified");
+        return;
+    }
+#endif
+
+#if CONFIG_EMU_HID_MANAGED
+    if (!emu_hid_boot_identity_init(
+            &s_hid_boot_identity,
+            virtual_hid_boot_provider,
+            NULL)) {
+        ESP_LOGW(TAG,
+                 "Virtual HID boot identity unavailable");
+    }
+#endif
+
     /* Set local time rules before initializing the machine,
      * storage and optional network services.
      */
@@ -1380,8 +1834,27 @@ void emu_run(const emu_machine_t *machine)
         memset(s_fb, 0, BOARD_LCD_H_RES * BOARD_LCD_V_RES * sizeof(uint16_t));
         lcd_flush(0, BOARD_LCD_V_RES);
     }
-    if (!emu_console_start(s_fb)) {
-        startup_failed("console initialization");
+    emu_console_start_result_t console_result =
+        emu_console_start(s_fb);
+
+    switch (console_result) {
+    case EMU_CONSOLE_START_OK:
+        break;
+
+    case EMU_CONSOLE_START_DRIVER_ERROR:
+        startup_failed("console driver initialization");
+        return;
+
+    case EMU_CONSOLE_START_TASK_ERROR:
+        startup_failed("console task initialization");
+        return;
+
+    case EMU_CONSOLE_START_CLEANUP_ERROR:
+        startup_failed("console cleanup incomplete");
+        return;
+
+    default:
+        startup_failed("unknown console initialization result");
         return;
     }
     log_reset_reason();
@@ -1389,9 +1862,21 @@ void emu_run(const emu_machine_t *machine)
         startup_failed("LCD initialization");
         return;
     }
+#if CONFIG_EMU_HID_COMBINED_STAGING
+#if CONFIG_EMU_HID_GUEST_TOUCH_TRIAL
+    s_combined_touch_available=touch_init()&&touch_gt911_trial_prepare();
+    ESP_LOGW(TAG, "USB_TOUCH_HID_TRIAL: strict physical touch=%d; BLE disabled",
+             (int)s_combined_touch_available);
+#else
+    bool setup_touch_available=touch_init();
+    ESP_LOGW(TAG, "USB_ONLY_HID_TRIAL: guest touch and BLE disabled; setup touch=%d",
+             (int)setup_touch_available);
+#endif
+#else
     if (!touch_init()) {
         ESP_LOGW(TAG, "GT911 unavailable; serial input only");
     }
+#endif
 
 #if CONFIG_EMU_WIFI
     bool net = net_init();     /* before BLE: WiFi needs the larger internal RAM blocks */
@@ -1406,11 +1891,15 @@ void emu_run(const emu_machine_t *machine)
     }
 #endif
 #endif
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    /* Managed BLE starts only after the bundle has been published. */
+#else
 #if CONFIG_EMU_BLE_HID
     if (err == ESP_OK) {
         static const ble_hid_callbacks_t callbacks = { .key = hid_key, .mouse = hid_mouse };
         ble_hid_start(&callbacks);
     }
+#endif
 #endif
     if (xTaskCreatePinnedToCoreWithCaps(stats_task, "stats", 4096, NULL, 2, NULL, 0,
                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
@@ -1438,6 +1927,15 @@ void emu_run(const emu_machine_t *machine)
      * no touchpad, no corner). It only polls the touch: the setup screen
      * (LVGL's ~16 KB, flash writes) is the main task's.
      */
+#if CONFIG_EMU_HID_GUEST_TOUCH_TRIAL
+    if(s_combined_touch_available &&
+       xTaskCreatePinnedToCoreWithCaps(touch_acquisition_task,"touch-acquire",
+           6144,NULL,SUPERVISOR_PRIO-1,&s_touch_acq_task,0,
+           MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS){
+        s_combined_touch_available=false;
+        ESP_LOGW(TAG,"strict touch acquisition task unavailable; USB HID only");
+    }
+#endif
     bool supervisor = s_fb != NULL &&
         xTaskCreatePinnedToCoreWithCaps(supervisor_task, "supervisor", 16384, NULL, SUPERVISOR_PRIO,
                                         NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
@@ -1507,6 +2005,16 @@ void emu_run(const emu_machine_t *machine)
             return;
         }
         s_audio_active = true;
+    }
+#endif
+#if CONFIG_EMU_HID_COMBINED_STAGING
+    if (!combined_hid_commit_startup()) {
+        startup_failed("combined HID publication timeout or failure");
+        return;
+    }
+    if (!combined_hid_start_physical()) {
+        startup_failed("combined HID physical startup failed");
+        return;
     }
 #endif
     /* Both tasks are behind the startup gate until this publication. */
