@@ -20,6 +20,13 @@ class MachineProfile(Protocol):
     keys: Mapping[str, int]
     modifiers: Mapping[str, str]
     locks: frozenset[str]
+    supported_keyboard_layouts: tuple[str, ...]
+    keyboard_geometry: str
+    managed_one_shot_modifiers: tuple[str, ...]
+    managed_latched_locks: frozenset[str]
+
+    def keyboard_rows(self, layout: str) -> tuple: ...
+    def managed_positions(self) -> frozenset[str]: ...
 
     def config(self, path: str) -> TransportConfig: ...
     def key(self, name, down=None) -> bytes: ...

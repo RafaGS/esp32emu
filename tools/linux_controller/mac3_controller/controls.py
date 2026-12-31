@@ -20,6 +20,7 @@ class Options(ttk.Frame):
         self.app = app
         self.layout = tk.StringVar(self, value=app.preferences.layout)
         self.mode = tk.StringVar(self, value=app.preferences.mode)
+        self.layout_buttons = {}
         for label, values, variable, callback in (
             ("Teclado", LAYOUTS, self.layout, self.change_layout),
             ("Apariencia", MODES, self.mode, self.change_mode),
@@ -28,7 +29,7 @@ class Options(ttk.Frame):
                 side="left", padx=(8, 10)
             )
             for value, text in values.items():
-                ttk.Radiobutton(
+                button = ttk.Radiobutton(
                     self,
                     style="Toolbutton",
                     text=text,
@@ -36,11 +37,13 @@ class Options(ttk.Frame):
                     variable=variable,
                     command=callback,
                     takefocus=False,
-                ).pack(side="left", padx=1)
+                )
+                button.pack(side="left", padx=1)
+                if variable is self.layout:
+                    self.layout_buttons[value] = button
             ttk.Frame(self, width=18, style="Panel.TFrame").pack(side="left")
-        ttk.Label(self, text="Mac3  /  1.1", style="Panel.TLabel").pack(
-            side="right", padx=6
-        )
+        self.machine_label = ttk.Label(self, text="Mac3  /  1.1", style="Panel.TLabel")
+        self.machine_label.pack(side="right", padx=6)
 
     def save(self, **changes):
         self.app.preferences = replace(self.app.preferences, **changes)

@@ -102,13 +102,21 @@ class MouseProducer:
 class CombinedTrace:
     """Bench wire allowlist; one transport instance and one shared token."""
     def __init__(self,transport,usages,emit=print,*,allow_capture=False,
-                 allow_prebegin_info=False, expected_firmware_project=None):
+                 allow_prebegin_info=False, expected_firmware_project=None, automatic_generation=None):
         if expected_firmware_project is not None:
             if (type(expected_firmware_project) is not str
                     or PROJECT.fullmatch(expected_firmware_project) is None):
                 raise ValueError("Invalid expected firmware project")
             if allow_prebegin_info:
                 raise ValueError("Identity and pre-BEGIN INFO are mutually exclusive")
+        if automatic_generation is not None:
+            if type(automatic_generation) is not int or automatic_generation<0:
+                raise ValueError("Invalid automatic generation")
+            if expected_firmware_project is not None or allow_prebegin_info or usages:
+                raise ValueError("Automatic trace requires empty initial usages and exclusive identity mode")
+        self._automatic_generation=automatic_generation
+        self._profile_binding=None
+        self._identity_required=expected_firmware_project is not None or automatic_generation is not None
         self._expected_firmware_project=expected_firmware_project
         self._identity_framer=None
         self._identity_reply=None
@@ -128,6 +136,30 @@ class CombinedTrace:
         self.common_bytes=0
     def open(self):self.transport.open()
     def close(self):self.transport.close()
+    @property
+    def automatic_generation(self):
+        return self._automatic_generation
+
+    def bind_profile(self,binding):
+        # Called by the owning worker, after both independent framers have
+        # accepted the same response and cancellation has been checked.
+        # No I/O, no factory, no callback. A binding is never replaced.
+        from .profile_admission import ResolvedProfile
+        from .core.hid_protocol import valid_usage
+        if (self._automatic_generation is None or self.stage!=2
+                or self._identity_uncertain or not self._identity_sent
+                or self._identity_reply is None or self._profile_binding is not None
+                or type(binding) is not ResolvedProfile
+                or binding.generation!=self._automatic_generation
+                or binding.identity!=self._identity_reply
+                or binding.entry.firmware_project!=self._identity_reply.project
+                or binding.profile.machine_id!=binding.entry.machine_id
+                or type(binding.usages) is not frozenset or not binding.usages
+                or any(type(u) is not int or not valid_usage(u) for u in binding.usages)):
+            raise ValueError("Invalid automatic profile binding")
+        self._profile_binding=binding
+        self.usages=binding.usages
+
     def read(self,n):
         if self._identity_uncertain:
             raise RuntimeError("Identity stream uncertain")
@@ -140,11 +172,12 @@ class CombinedTrace:
                 self._identity_bytes+=len(data)
                 if not data and self._identity_framer.ready:
                     reply=self._identity_framer.finish()
-                    require_project(reply,self._expected_firmware_project)
+                    if self._automatic_generation is None:
+                        require_project(reply,self._expected_firmware_project)
                     self._identity_reply=reply
                     self.emit("IDENTITY_WIRE_BYTES="+str(self._identity_bytes))
         except BaseException:
-            if self._expected_firmware_project is not None:
+            if self._identity_required:
                 self._identity_uncertain=True
             raise
         if data:
@@ -162,7 +195,7 @@ class CombinedTrace:
         transition=None
         if self._identity_uncertain:
             raise RuntimeError("Identity stream uncertain")
-        if self._expected_firmware_project is not None and self.stage==2:
+        if self._identity_required and self.stage==2:
             if not self._identity_sent:
                 # The worker generated the nonce. Accept only the exact
                 # canonical query; the trace never generates its own nonce.
@@ -186,6 +219,8 @@ class CombinedTrace:
                 return n
             if data!=b'H B\n' or self._identity_reply is None:
                 raise RuntimeError("Verified identity required before BEGIN")
+            if self._automatic_generation is not None and self._profile_binding is None:
+                raise RuntimeError("Resolved profile binding required before BEGIN")
         if self.prebegin_info_uncertain:
             raise RuntimeError("Pre-BEGIN INFO stream uncertain")
         if self.allow_prebegin_info and self.stage==2 and self.phase=="negotiating":
@@ -224,7 +259,7 @@ class CombinedTrace:
             if (data!=mp.activate(token) or token.boot_id!=self.token.boot_id
                     or token.session_id<=self.token.session_id):
                 raise RuntimeError("Token de reemplazo no válido")
-            if (self._expected_firmware_project is not None
+            if (self._identity_required
                     and (self._identity_reply is None
                          or token.boot_id!=self._identity_reply.boot_id)):
                 self._identity_uncertain=True
@@ -238,7 +273,7 @@ class CombinedTrace:
             if len(fields)!=3 or fields[:2]!=['H','A']:raise RuntimeError("Activación de ratón requerida")
             token=HIDToken.parse(fields[2])
             if data!=mp.activate(token):raise RuntimeError("Activación no canónica")
-            if (self._expected_firmware_project is not None
+            if (self._identity_required
                     and (self._identity_reply is None
                          or token.boot_id!=self._identity_reply.boot_id)):
                 self._identity_uncertain=True
@@ -255,14 +290,15 @@ class CombinedTrace:
                     raise RuntimeError("Informe fuera de la política primaria")
                 self.seq=r.seq;self.mask=r.mask
             elif op in ('D','U'):
-                if len(fields)!=4 or int(fields[3],16) not in self.usages:
+                usages=self.usages if self._automatic_generation is None else self._profile_binding.usages
+                if len(fields)!=4 or int(fields[3],16) not in usages:
                     raise RuntimeError("Uso de teclado no cualificado")
             elif op in ('P','E'):
                 if len(fields)!=3 or (op=='E' and self.mask):
                     raise RuntimeError("Fin de sesión con botón proyectado activo")
                 if op=='E' and self.allow_capture:transition="ended"
             else:raise RuntimeError("Operación no cualificada")
-        if self._expected_firmware_project is not None:
+        if self._identity_required:
             self._identity_uncertain=True
         self.emit('TX '+data.decode('ascii').strip())
         n=self.transport.write(data)

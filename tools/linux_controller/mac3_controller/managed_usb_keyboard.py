@@ -14,15 +14,19 @@ from mac3_controller.transports.usb_discovery import discover_usb,select_usb
 from mac3_controller.transports.usb_session import USBSession
 from mac3_controller.transports.usb_transport import LibUSBTransport
 
-# Host-test qualification policy for the selected Mac3 profile only.
-# Position mapping in core remains independent of the emulated machine.
-# Caps now enabled for qualification; Help and F13-F15 require an explicit profile adapter.
+# Validate an explicit profile-owned qualification policy. The legacy Mac3
+# bench constants below remain unchanged for the original qualification mode.
 def qualified_positions(profile):
-    return frozenset(
-        name for name, usage in LOGICAL_USAGES.items()
-        if profile.modifiers.get(name, name) in profile.keys
-        and (0x04 <= usage <= 0x64 or usage == 0x67 or 0xE0 <= usage <= 0xE7)
-    )
+    policy=getattr(profile,"managed_positions",None)
+    if not callable(policy):
+        raise ValueError("Perfil sin posiciones HID cualificadas")
+    names=policy()
+    if type(names) is not frozenset or any(
+        type(name) is not str or name not in LOGICAL_USAGES
+        or profile.modifiers.get(name,name) not in profile.keys for name in names
+    ):
+        raise ValueError("Posiciones HID no válidas para el perfil")
+    return names
 
 ALLOWED=qualified_positions(Mac3Profile())
 USAGES={LOGICAL_USAGES[k] for k in ALLOWED}
@@ -62,9 +66,9 @@ class Panel(KeyboardPanel):
     # This opt-in panel uses real down/up for ordinary keys. The existing
     # ordered ownership engine remains the sole owner of wire state.
     def allowed(self,name):
-        return name in ALLOWED and super().allowed(name)
+        return name in qualified_positions(self.profile) and super().allowed(name)
 
-    _ONE_SHOT_MODIFIER_NAMES=("Shift","RShift","Control","RControl","Option","ROption","Command","RCommand")
+    _ONE_SHOT_MODIFIER_NAMES=Mac3Profile.managed_one_shot_modifiers  # compatibility alias only
 
     def _sticky_modifier_snapshot(self,producer,name):
         if name in self.profile.modifiers or name in self.profile.locks:
@@ -73,7 +77,7 @@ class Panel(KeyboardPanel):
         if producer.canonical(name) in leases:
             return ()  # No new logical key-down if another owner already holds it.
         versions=getattr(self,'_modifier_versions',{})
-        return tuple((shift,versions.get(shift,0)) for shift in self._ONE_SHOT_MODIFIER_NAMES
+        return tuple((shift,versions.get(shift,0)) for shift in self.profile.managed_one_shot_modifiers
                      if shift in self.profile.modifiers and (shift,'sticky') in leases.get(producer.canonical(shift),()))
 
     def _consume_sticky_modifiers(self,producer,snapshot):
@@ -136,22 +140,25 @@ class Panel(KeyboardPanel):
                     self._consume_sticky_modifiers(producer,snapshot)
             self.paint(name)
             return
-        # ADB Caps is qualified as a physical latch for Mac3 only, not a
-        # global reinterpretation of HID Caps Lock.
-        if self.pressed=='Caps' and self.profile.machine_id=='mac3':
+        # A physical latch is an explicit profile decision, not a generic
+        # reinterpretation of HID Caps Lock.
+        if self.pressed in self.profile.managed_latched_locks:
             name,self.pressed=self.pressed,None
             producer,self._pressed_keyboard=self._pressed_keyboard,None
             engine=self.app.manager.inputs
             if engine and producer is engine.keyboard and name==self.hit(event):
                 self.app.call(producer.toggle,name)
-                print('PANEL_MAC3_CAPS_TOGGLE',flush=True)
+                if self.profile.machine_id=='mac3' and name=='Caps':
+                    print('PANEL_MAC3_CAPS_TOGGLE',flush=True)
+                else:
+                    print('PANEL_PROFILE_LOCK_TOGGLE',name,flush=True)
             self.paint(name)
             return
         # Only clicks on virtual one-shot modifiers change their versions.
         name=self.pressed
         producer=self._pressed_keyboard
         engine=self.app.manager.inputs
-        valid=(name in self._ONE_SHOT_MODIFIER_NAMES and engine and
+        valid=(name in self.profile.managed_one_shot_modifiers and engine and
                producer is engine.keyboard and name==self.hit(event))
         old=bool(valid and (name,'sticky') in producer.leases.get(producer.canonical(name),()))
         super().click(event)

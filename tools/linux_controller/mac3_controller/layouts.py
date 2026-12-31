@@ -67,12 +67,11 @@ def legend(name, layout):
 
 
 def rows(profile, layout):
-    result = [list(row) for row in profile.layout]
-    if layout == "ES":
-        result[2].remove("\\")
-        result[3].insert(result[3].index("Return"), "\\")
-        result[4].insert(1, "ISO")
-    return tuple(tuple(legend(key, layout) for key in row) for row in result)
+    # Geometry is profile-owned; this layer only converts positions to legends.
+    if layout not in profile.supported_keyboard_layouts:
+        raise ValueError("Distribución de teclado no soportada")
+    return tuple(tuple(legend(key, layout) for key in row)
+                 for row in profile.keyboard_rows(layout))
 
 
 def release_for_layout(engine):

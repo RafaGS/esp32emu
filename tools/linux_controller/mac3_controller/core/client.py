@@ -88,6 +88,7 @@ class Ticket:
         self._mouse_setup_bytes = 0
         self._identity_setup_bytes = 0
         self._identity_response = None
+        self._profile_binding = None
         self._hid_request = hid_request
         self._common_query = common_query
         self._common_response = None
@@ -135,6 +136,12 @@ class Ticket:
         if not self.done.is_set() or self.result.state is not S.ACKNOWLEDGED:
             return None
         return self._identity_response
+
+    @property
+    def profile_binding(self):
+        if not self.done.is_set() or self.result.state is not S.ACKNOWLEDGED:
+            return None
+        return self._profile_binding
 
     @property
     def common_response(self):
@@ -217,6 +224,7 @@ class SerialClient:
         combined_capture=False,
         combined_prebegin_info=False,
         expected_firmware_project=None,
+        profile_admission=None,
     ):
         if type(managed_hid) is not bool:
             raise TypeError("managed_hid must be bool")
@@ -252,6 +260,20 @@ class SerialClient:
                 raise ValueError("Invalid expected firmware project")
             if not managed_mouse or combined_prebegin_info:
                 raise ValueError("Identity requires combined HID without pre-BEGIN INFO")
+        if profile_admission is not None:
+            from ..profile_admission import ProfileAdmission
+            if type(profile_admission) is not ProfileAdmission:
+                raise TypeError("ProfileAdmission required")
+            if expected_firmware_project is not None:
+                raise ValueError("Explicit project and automatic admission are mutually exclusive")
+            if not managed_mouse or combined_prebegin_info:
+                raise ValueError("Profile admission requires combined HID without pre-BEGIN INFO")
+            if (getattr(transport,"automatic_generation",None)!=generation
+                    or not callable(getattr(transport,"bind_profile",None))):
+                raise ValueError("Automatic admission requires generation-bound trace")
+        self._profile_admission = profile_admission
+        self._resolved_profile = None
+        self._identity_required = expected_firmware_project is not None or profile_admission is not None
         self._expected_firmware_project = expected_firmware_project
         self._identity_attempted = False
         self._firmware_identity = None
@@ -588,7 +610,8 @@ class SerialClient:
             # One empty bounded read, not a proof of future stream silence.
             if not chunk and framer.ready:
                 identity = framer.finish()
-                require_project(identity, self._expected_firmware_project)
+                if self._profile_admission is None:
+                    require_project(identity, self._expected_firmware_project)
                 check()
                 return identity
             if not chunk:
@@ -910,7 +933,7 @@ class SerialClient:
             else:
                 reason = None
 
-            if reason is None and self._expected_firmware_project is not None:
+            if reason is None and self._identity_required:
                 if operation is HIDOperation.CAPABILITIES and self._identity_attempted:
                     reason = "Identity negotiation already admitted"
                 elif operation is HIDOperation.BEGIN and self._firmware_identity is None:
@@ -938,7 +961,7 @@ class SerialClient:
                 return t
 
             if (operation is HIDOperation.CAPABILITIES
-                    and self._expected_firmware_project is not None):
+                    and self._identity_required):
                 self._identity_attempted = True
                 t._prebegin_cancel_lock = Lock()
             if operation is HIDOperation.BEGIN:
@@ -1079,19 +1102,23 @@ class SerialClient:
                         and session.state is HIDSessionState.NEGOTIATED
                     )
             if (operation is HIDOperation.BEGIN
-                    and self._expected_firmware_project is not None):
+                    and self._identity_required):
                 require_boot(self._firmware_identity, session.token)
             self._mouse_negotiate(operation, t)
             self._ordered_ack(t)
             if (operation is HIDOperation.CAPABILITIES
-                    and self._expected_firmware_project is not None):
+                    and self._identity_required):
                 sleep(self.config.inter_command_delay_s)
                 identity = self._read_firmware_identity(t)
+                binding = None if self._profile_admission is None else self._profile_admission.resolve(identity, self.generation)
                 # Atomic publication versus cancellation and stop.
                 with self.lock, t._prebegin_cancel_lock:
                     self._common_check_running()
                     if t.cancelled.is_set():
                         raise HIDReceiveError("Identity negotiation cancelled")
+                    if binding is not None:
+                        self.transport.bind_profile(binding)
+                    self._resolved_profile = t._profile_binding = binding
                     self._firmware_identity = t._identity_response = identity
                     t._advance(S.ACKNOWLEDGED,
                         bytes_written=count+t._mouse_setup_bytes+t._identity_setup_bytes)
@@ -1421,7 +1448,7 @@ class SerialClient:
                 now = check_locked()
                 cycle.accept_begin(wire, now, epoch=epoch)
                 token = self._hid_session.token
-                if self._expected_firmware_project is not None:
+                if self._identity_required:
                     require_boot(self._firmware_identity, token)
                 if not self._combined_capture:
                     publish_cycle()

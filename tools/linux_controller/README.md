@@ -1,16 +1,23 @@
-# Linux Controller 1.2.0rc4
+# Linux Controller 1.2.0rc5
 
 Candidato de publicación para ESP32EMU / Waveshare ESP32-P4. La distribución
 Python conserva el nombre mac3-linux-controller y el módulo mac3_controller.
 
 ## Alcance
 
-RC3 fue cualificado físicamente sobre ESP32Mac3 y Waveshare con firmware
-gestionado identity-on; RC4 prepara la publicación y elimina la dependencia
-de una unidad concreta en las herramientas de cualificación. La nueva
-cualificación de RC4 debe completarse antes de declararlo equivalente a RC3.
-Solo el perfil Mac3 está implementado y cualificado en RC3; no se declara
-compatibilidad con otros emuladores.
+RC5 incorpora selección automática de perfil a partir de la identidad EMUID
+del firmware. Se ha cualificado el funcionamiento físico del candidato
+sobre Waveshare con ESP32Mac3, con teclado, ratón, reconexión, capturas e
+información. El único perfil real registrado y cualificado es Mac3.
+Otros emuladores requieren perfiles propios y cualificación independiente.
+La arquitectura y sus pruebas sintéticas no equivalen a compatibilidad
+física con ESP32AMI, ESP32PCW u otros emuladores.
+
+La entrada explícita es `linux-controller-auto`. El comando
+`linux-controller` conserva la entrada de identidad seleccionada de RC4,
+y `mac3-controller` conserva la interfaz histórica. No hay fallback
+silencioso en la identificación automática. Si la identidad no corresponde
+a un perfil registrado y admitido, no se activa la entrada.
 
 ## Instalación local en Linux
 

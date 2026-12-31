@@ -132,6 +132,29 @@ class Mac3Profile:
         )
     )
     locks = frozenset({"Caps"})
+    # Qualified Mac3 behavior. Other profiles must define their own policy.
+    managed_one_shot_modifiers = ("Shift","RShift","Control","RControl","Option","ROption","Command","RCommand")
+    managed_latched_locks = frozenset({"Caps"})
+    supported_keyboard_layouts = ("US", "ES")
+    keyboard_geometry = "mac3_extended"
+
+    def keyboard_rows(self, layout):
+        if layout not in self.supported_keyboard_layouts:
+            raise ValueError("Distribución de teclado no soportada")
+        result = [list(row) for row in self.layout]
+        if layout == "ES":
+            result[2].remove("\\")
+            result[3].insert(result[3].index("Return"), "\\")
+            result[4].insert(1, "ISO")
+        return tuple(tuple(row) for row in result)
+
+    def managed_positions(self):
+        from .core.hid_keyboard import LOGICAL_USAGES
+        return frozenset(
+            name for name, usage in LOGICAL_USAGES.items()
+            if self.modifiers.get(name, name) in self.keys
+            and (0x04 <= usage <= 0x64 or usage == 0x67 or 0xE0 <= usage <= 0xE7)
+        )
     keys = MappingProxyType(CODES)
     modifiers = MappingProxyType(
         {

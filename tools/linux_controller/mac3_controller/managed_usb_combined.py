@@ -3,6 +3,8 @@ import sys,traceback,tkinter as tk
 from . import ui
 from .managed_usb_keyboard import ManagedOnlyManager,Panel,USAGES,require,ticket,qualified_positions,require_qualification_serial
 from .profile_registry import DEFAULT_REGISTRY
+from .profile_admission import ProfileAdmission, ResolvedProfile
+from .session_profile_view import SessionProfileView
 from .core.firmware_identity import require_project,require_boot
 from .core.hid_keyboard import LOGICAL_USAGES
 from .managed_mouse_input import MouseProducer,CombinedTrace,CaptureRetired
@@ -22,13 +24,37 @@ def log_wire(line):
 class CombinedManager(ManagedOnlyManager):
     qualification_serial=None
     require_firmware_identity=False
+    automatic_profile=False
+    _published_profile_view=None
+
+    @property
+    def active_profile_view(self):
+        # A placeholder or the last profile is not evidence of an active
+        # automatic session. Retire a stale publication permanently.
+        view=self._published_profile_view
+        if view is not None and not view.current(self):
+            self._published_profile_view=None
+            return None
+        return view
 
     def connect_usb_device(self,device,observer,*,usb_config=None):
         self._require_connection_slot()
         selected_profile=self.profile
+        # Called only after the connection-slot check. Do not revoke a live
+        # session merely because a redundant connect was rejected.
+        self._published_profile_view=None
         expected=None
+        admission=None
         usages=USAGES
-        if self.require_firmware_identity:
+        generation=self.generation+1
+        if self.automatic_profile:
+            require(self.require_firmware_identity,'La selección automática requiere identidad')
+            # No guest input policy is selected from the current UI placeholder.
+            # The worker resolves once from the parsed firmware identity.
+            admission=ProfileAdmission(DEFAULT_REGISTRY,
+                lambda profile:frozenset(LOGICAL_USAGES[k] for k in qualified_positions(profile)))
+            usages=()
+        elif self.require_firmware_identity:
             expected=DEFAULT_REGISTRY.expected_firmware_project(selected_profile)
             require(selected_profile.capabilities.mouse_relative,'Perfil sin ratón relativo')
             usages={LOGICAL_USAGES[k] for k in qualified_positions(selected_profile)}
@@ -43,7 +69,8 @@ class CombinedManager(ManagedOnlyManager):
                      or identity.serial==qualification_serial),
                 'Dispositivo USB incorrecto o no disponible')
         require(select_usb(discover_usb(cfg),identity)==device,'Instancia USB cambió')
-        require(self.profile.capabilities.mouse_relative,'Perfil sin ratón relativo')
+        if admission is None:
+            require(self.profile.capabilities.mouse_relative,'Perfil sin ratón relativo')
         def rediscover(config,**kwargs):
             now=discover_usb(config,**kwargs)
             require(select_usb(now,identity)==device,'Instancia USB cambió')
@@ -51,11 +78,16 @@ class CombinedManager(ManagedOnlyManager):
         session=USBSession(identity,cfg,discover=rediscover)
         # The same immutable local mapping configures both layers.
         identity_options={} if expected is None else dict(expected_firmware_project=expected)
+        trace_options=dict(identity_options)
+        client_options=dict(identity_options)
+        if admission is not None:
+            trace_options=dict(automatic_generation=generation)
+            client_options=dict(profile_admission=admission)
         c=SerialClient(CombinedTrace(LibUSBTransport(session),usages,log_wire,allow_capture=True,
-                                     **identity_options),
+                                     **trace_options),
             TransportConfig(baudrate=921600,dtr=False,rts=False,read_timeout_s=.02,inter_command_delay_s=.075),
-            self.generation+1,managed_hid=True,stream_boundary_confirmed=True,
-            ordered_hid=True,managed_mouse=True,combined_capture=True,**identity_options)
+            generation,managed_hid=True,stream_boundary_confirmed=True,
+            ordered_hid=True,managed_mouse=True,combined_capture=True,**client_options)
         c.bus.subscribe(observer)
         self.generation+=1;self.client=c;self.inputs=None;self._native_usb_session=session
         self.device=DeviceState.UNKNOWN
@@ -63,7 +95,8 @@ class CombinedManager(ManagedOnlyManager):
         try:
             require(c.ready.wait(8.0) and c.state is TransportState.CONNECTED,'Worker no conectado')
             identified=None
-            if expected is None:
+            binding=None
+            if expected is None and admission is None:
                 r=ticket(c,HIDOperation.CAPABILITIES)
             else:
                 cap=c.submit_hid(HIDOperation.CAPABILITIES)
@@ -74,6 +107,15 @@ class CombinedManager(ManagedOnlyManager):
                         'Identidad del firmware no confirmada: '+str(cap.result.detail))
                 r=cap.hid_response
                 identified=cap.firmware_identity
+                if admission is not None:
+                    binding=cap.profile_binding
+                    require(type(binding) is ResolvedProfile
+                            and binding.generation==generation
+                            and binding.identity==identified
+                            and binding.entry is admission.registry.entry(binding.entry.machine_id)
+                            and binding.profile.machine_id==binding.entry.machine_id,
+                            'Vinculación de perfil no confirmada')
+                    expected=binding.entry.firmware_project
                 require_project(identified,expected)
                 require(self.profile is selected_profile,'Perfil seleccionado cambió')
                 print(f'FIRMWARE_IDENTITY_VERIFIED project={identified.project} boot={identified.boot_id:016X}',flush=True)
@@ -84,11 +126,23 @@ class CombinedManager(ManagedOnlyManager):
                 require(self.profile is selected_profile,'Perfil seleccionado cambió')
                 print(f'FIRMWARE_BOOT_BOUND project={identified.project} boot={identified.boot_id:016X}',flush=True)
             require(c.mouse_snapshot()[:4]==(True,0,0,False),'Activación de ratón no confirmada')
-            self.inputs=InputEngine(c,selected_profile,self.warnings,ordered_keyboard=True,managed_capture=True)
+            active_profile=selected_profile if binding is None else binding.profile
+            engine=InputEngine(c,active_profile,self.warnings,ordered_keyboard=True,managed_capture=True)
+            if binding is not None:
+                # The UI manager publishes the pinned worker profile only
+                # after BEGIN, matched boot, mouse activation and engine creation.
+                require(self.profile is selected_profile and self.client is c
+                        and self.generation==generation,'Sesión o perfil cambió')
+                self._profile=active_profile
+                print(f'AUTOMATIC_PROFILE_BOUND generation={generation} profile={binding.entry.machine_id}',flush=True)
+            self.inputs=engine
+            if binding is not None:
+                self._published_profile_view=SessionProfileView(binding,c,engine)
             self.opened+=1
             print('FULL_GUI_MANAGED_SESSION_OPENED generation='+str(self.generation),flush=True)
             print('COMBINED_MOUSE_ACTIVATED generation='+str(self.generation),flush=True)
         except Exception:
+            self._published_profile_view=None
             self.failed=True;c.stop();c.thread.join(8)
             raise
 
@@ -101,6 +155,14 @@ class QualifiedCombinedManager(CombinedManager):
 class IdentityCombinedManager(CombinedManager):
     """Explicit versioned identity mode; no legacy fallback."""
     require_firmware_identity=True
+
+class AutomaticIdentityCombinedManager(IdentityCombinedManager):
+    """Opt-in candidate manager; not wired into the installed GUI yet."""
+    automatic_profile=True
+
+class QualifiedAutomaticIdentityCombinedManager(AutomaticIdentityCombinedManager):
+    # The physical candidate qualification uses the previously verified board.
+    qualification_serial=QualifiedCombinedManager.qualification_serial
 
 class QualifiedIdentityCombinedManager(QualifiedCombinedManager):
     """Same identity mode with the existing physical board restriction."""
@@ -179,9 +241,16 @@ class CombinedWindow(ui.MainWindow):
         print('GUI_LOG',str(line),flush=True)
         super().log(line)
 
-def _run(*,require_session,identity=False):
+def _run(*,require_session,identity=False,automatic=False):
+    if automatic and not identity:
+        raise ValueError("La identificación automática requiere identidad de firmware")
     root=tk.Tk()
-    if identity:
+    if automatic:
+        # Lazy import: legacy entrypoints do not import the candidate window.
+        from .automatic_window import AutomaticCombinedWindow
+        factory=QualifiedAutomaticIdentityCombinedManager if require_session else AutomaticIdentityCombinedManager
+        app=AutomaticCombinedWindow(root,manager_factory=factory)
+    elif identity:
         app=CombinedWindow(root,qualification=require_session,identity=True)
     else:
         app=CombinedWindow(root,qualification=require_session)
@@ -224,6 +293,14 @@ def run_identity():
 def run_identity_qualification():
     """Strict physical qualification entry point, not yet installed."""
     return _run(require_session=True,identity=True)
+
+def run_automatic():
+    """Explicit experimental entry point, not the installed launcher."""
+    return _run(require_session=False,identity=True,automatic=True)
+
+def run_automatic_qualification():
+    """Require a successful session on the previously qualified board."""
+    return _run(require_session=True,identity=True,automatic=True)
 
 if __name__=='__main__':
     try:_run(require_session=True)

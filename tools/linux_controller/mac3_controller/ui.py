@@ -135,7 +135,7 @@ class MousePad(tk.Label):
 
 
 class MainWindow:
-    def __init__(self, root, demo=False, *, manager_factory=None, keyboard_factory=None, mousepad_factory=None):
+    def __init__(self, root, demo=False, *, manager_factory=None, keyboard_factory=None, mousepad_factory=None, options_factory=None, viewer_factory=None):
         self.root = root
         self.demo = demo
         self.manager = (ConnectionManager if manager_factory is None else manager_factory)()
@@ -209,7 +209,7 @@ class MainWindow:
             self.config_status.pack(
                 fill="x", padx=12, pady=(0, 4)
             )
-        self.options = Options(root, self)
+        self.options = (Options if options_factory is None else options_factory)(root, self)
         self.options.pack(fill="x")
         log_panel = ttk.Frame(root, padding=(8, 4))
         log_panel.pack(side="bottom", fill="x")
@@ -248,7 +248,7 @@ class MainWindow:
         center.pack(fill="both", expand=True)
         self.pad = (MousePad if mousepad_factory is None else mousepad_factory)(center, self)
         self.pad.pack(side="left", fill="both", padx=5)
-        self.viewer = ScreenViewer(center, self)
+        self.viewer = (ScreenViewer if viewer_factory is None else viewer_factory)(center, self)
         self.viewer.pack(side="left", fill="both", expand=True)
         root.bind("<Escape>", self.pad.leave)
         root.bind("<Control-Shift-S>", self.shortcut)

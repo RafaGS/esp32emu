@@ -11,7 +11,7 @@ from typing import Callable
 from .profile import MachineProfile
 from .mac3_profile import Mac3Profile
 from .core.managed_console_receiver import InfoReply
-from .core.firmware_identity import PROJECT
+from .core.firmware_identity import PROJECT, FirmwareIdentity
 
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,31}", re.ASCII)
 _TOKEN = re.compile(r"[!-~]{1,64}", re.ASCII)
@@ -81,6 +81,28 @@ class ProfileRegistry:
         if type(selected_profile) is not type(self.create(entry.machine_id)):
             raise ValueError("Selected profile is not the registered implementation")
         return entry.firmware_project
+
+    def resolve_firmware_identity(self, identity: FirmwareIdentity, *,
+                                  selected_id: str | None = None) -> ProfileEntry:
+        """Resolve a validated identity to one registered entry, without I/O.
+
+        None denotes automatic selection; an explicit ID must match exactly.
+        No factories run here. The caller must enforce fresh nonce, device,
+        boot, capability and session admission checks on the owning worker.
+        This result alone never authorizes guest input.
+        """
+        if type(identity) is not FirmwareIdentity:
+            raise TypeError("Parsed FirmwareIdentity required")
+        selected = None if selected_id is None else self.entry(selected_id)
+        found = tuple(e for e in self._entries.values()
+                      if e.firmware_project is not None
+                      and e.firmware_project == identity.project)
+        if len(found) != 1:
+            raise ValueError("Unknown or ambiguous firmware project")
+        entry = found[0]
+        if selected is not None and entry is not selected:
+            raise ValueError("Explicit profile does not match firmware project")
+        return entry
 
     def display_hint(self, selected_id, info):
         """Compare a parsed EMUINFO token. Not unique machine/boot proof."""
